@@ -331,7 +331,19 @@ victoria-metrics:
   packages:
     victoria-metrics:
       container:
+        base: freebsd:dynamic
+        assets:
+          - archive: https://github.com/cynix/freebsd-binaries/releases/download/victoria-metrics-v{version}/vmutils-{version}-freebsd_{arch}.tar.gz
+            files:
+              - src: vmauth
+          - release:
+              repo: cynix/freebsd-binaries
+              ref: /groundcontrol-v(?P<version>.+)/
+            glob: "groundcontrol-v{version}-{triple}.tar.gz"
+            files:
+              - src: groundcontrol
         user: victoria-metrics=289
+        entrypoint: [/usr/local/bin/groundcontrol, /usr/local/etc/groundcontrol.toml]
     vmalert:
       container:
         user: alertmanager=479

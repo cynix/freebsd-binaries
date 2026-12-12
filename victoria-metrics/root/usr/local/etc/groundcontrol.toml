@@ -1,0 +1,17 @@
+[[processes]]
+name = "victoria-metrics"
+run = [
+    "/usr/local/bin/victoria-metrics",
+    "-httpListenAddr=127.0.0.1:8429",
+    "-envflag.enable",
+    "-envflag.prefix=VM_",
+]
+
+[[processes]]
+name = "vmauth"
+run = [
+    "/usr/local/bin/vmauth",
+    "-httpListenAddr=:8428",
+    "-httpInternalListenAddr=127.0.0.1:8427",
+    "-auth.config=/usr/local/etc/vmauth.yaml",
+]

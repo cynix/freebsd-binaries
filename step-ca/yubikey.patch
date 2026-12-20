@@ -1,0 +1,72 @@
+diff --git a/vendor/go.step.sm/crypto/kms/yubikey/yubikey.go b/vendor/go.step.sm/crypto/kms/yubikey/yubikey.go
+index cbad553..57a440f 100644
+--- a/vendor/go.step.sm/crypto/kms/yubikey/yubikey.go
++++ b/vendor/go.step.sm/crypto/kms/yubikey/yubikey.go
+@@ -151,17 +151,32 @@ var pivOpen = func(card string) (pivKey, error) {
+ 	return piv.Open(card)
+ }
+ 
+-// openCard wraps pivOpen with a cache. It loads a card connection from the
+-// cache if present.
+-func openCard(card string) (pivKey, error) {
+-	if v, ok := pivMap.Load(card); ok {
+-		return v.(pivKey), nil
++// openCard returns a cached or new connection if the card matches the optional serial.
++func openCard(card, serial string) (pivKey, error) {
++	var yk pivKey
++	v, cached := pivMap.Load(card)
++	if cached {
++		yk = v.(pivKey)
++	} else {
++		var err error
++		yk, err = pivOpen(card)
++		if err != nil {
++			return nil, err
++		}
+ 	}
+-	yk, err := pivOpen(card)
+-	if err != nil {
+-		return nil, err
++
++	if serial != "" {
++		s, err := yk.Serial()
++		if err != nil || serial != strconv.FormatUint(uint64(s), 10) {
++			if !cached {
++				_ = yk.Close()
++			}
++			return nil, err
++		}
++	}
++	if !cached {
++		pivMap.Store(card, yk)
+ 	}
+-	pivMap.Store(card, yk)
+ 	return yk, nil
+ }
+ 
+@@ -262,20 +277,16 @@ func New(_ context.Context, opts apiv1.Options) (*YubiKey, error) {
+ 	if serial != "" {
+ 		// Attempt to locate the yubikey with the given serial.
+ 		for _, name := range cards {
+-			if k, err := openCard(name); err == nil {
+-				if s, err := k.Serial(); err == nil {
+-					if serial == strconv.FormatUint(uint64(s), 10) {
+-						yk = k
+-						card = name
+-						break
+-					}
+-				}
++			if k, _ := openCard(name, serial); k != nil {
++				yk = k
++				card = name
++				break
+ 			}
+ 		}
+ 		if yk == nil {
+ 			return nil, errors.Errorf("failed to find key with serial number %s, slot 0x9a might be empty", serial)
+ 		}
+-	} else if yk, err = openCard(cards[0]); err != nil {
++	} else if yk, err = openCard(card, ""); err != nil {
+ 		return nil, errors.Wrap(err, "error opening yubikey")
+ 	}
+ 

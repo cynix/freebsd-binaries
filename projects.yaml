@@ -280,13 +280,20 @@ step:
         - '-X=main.BuildTime={{.Date}}'
 
 step-ca:
-  container:
-    assets:
-      - pkg:
-          - step-certificates
-          - pcsc-lite
-    user: step
-    entrypoint: /usr/local/sbin/step-ca
+  source: smallstep/certificates
+  builder: cgo
+  packages:
+    step-ca:
+      vendor: true
+      pkg:
+        - pcsc-lite
+      ldflags:
+        - '-X=main.Version={{.Version}}'
+        - '-X=main.BuildTime={{.Date}}'
+      container:
+        assets:
+          - pkg: pcsc-lite
+        user: step=266
 
 step-posture-connector:
   source: jedda/step-posture-connector

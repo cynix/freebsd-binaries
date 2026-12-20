@@ -30,11 +30,13 @@ type GoPackage struct {
 }
 
 type GoConfig struct {
+	Vendor  bool
+	Pkg     []string
+	Before  []string
 	Main    string
 	Flags   []string
 	Ldflags []string
 	Tags    []string
-	Before  []string
 	Files   []string
 }
 
@@ -106,6 +108,14 @@ func (gp *GoProject) BuildPackage(core utils.Core, gh *github.Client, version, n
 		return fmt.Errorf("unknown package: %q", name)
 	}
 
+	if pkg.Vendor {
+		if err := core.Group("Vendoring Go dependencies", func() error {
+			return utils.Command("go", "mod", "vendor").In("src").Run()
+		}); err != nil {
+			return err
+		}
+	}
+
 	if err := gp.ApplyPatches(core); err != nil {
 		return err
 	}
@@ -149,26 +159,39 @@ func (gp *GoPackage) Build(core utils.Core, name, version string, arch []string,
 	gr.Release.Disable = true
 	gr.Before.Hooks = gp.Before
 
+	if len(gp.Pkg) > 0 && !cgo {
+		return fmt.Errorf("pkg requires the cgo builder")
+	}
+
 	for _, bin := range gp.Binaries {
 		gb := goReleaserBuild{
 			Id:      bin,
 			Binary:  bin,
 			Main:    strings.ReplaceAll(gp.Main, "{binary}", bin),
 			Flags:   append(gp.Flags, "-trimpath"),
-			Ldflags: append(gp.Ldflags, "-buildid=", "-extldflags=-static", "-s", "-w"),
+			Ldflags: append(gp.Ldflags, "-buildid=", "-s", "-w"),
 			Tags:    gp.Tags,
 			Targets: slices.Map(arch, func(s string) string { return "freebsd_" + s }),
 		}
 
+		if gp.Vendor {
+			gb.Flags = append(gb.Flags, "-mod=vendor")
+		}
+
+		if len(gp.Pkg) == 0 {
+			gb.Ldflags = append(gb.Ldflags, "-extldflags=-static")
+		}
+
 		if cgo {
+			const sysroot = `/freebsd/{{ if eq .Arch "amd64" }}amd64{{ else }}aarch64{{ end }}`
+			const target = `--target={{ if eq .Arch "amd64" }}x86_64{{ else }}aarch64{{ end }}-unknown-freebsd --sysroot=` + sysroot
 			gb.Env = []string{
 				"CGO_ENABLED=1",
-				"CGO_CFLAGS=--target={{ if eq .Arch \"amd64\" }}x86_64{{ else }}aarch64{{ end }}-unknown-freebsd --sysroot=/freebsd/{{ if eq .Arch \"amd64\" }}amd64{{ else }}aarch64{{ end }}",
-				"CGO_CXXFLAGS=--target={{ if eq .Arch \"amd64\" }}x86_64{{ else }}aarch64{{ end }}-unknown-freebsd --sysroot=/freebsd/{{ if eq .Arch \"amd64\" }}amd64{{ else }}aarch64{{ end }}",
-				"CGO_LDFLAGS=--target={{ if eq .Arch \"amd64\" }}x86_64{{ else }}aarch64{{ end }}-unknown-freebsd --sysroot=/freebsd/{{ if eq .Arch \"amd64\" }}amd64{{ else }}aarch64{{ end }} -fuse-ld=lld",
-				"PKG_CONFIG_LIBDIR=/freebsd/{{ if eq .Arch \"amd64\" }}amd64{{ else }}aarch64{{ end }}/usr/libdata/pkgconfig:/freebsd/{{ if eq .Arch \"amd64\" }}amd64{{ else }}aarch64{{ end }}/usr/local/libdata/pkgconfig",
-				"PKG_CONFIG_PATH=",
-				"PKG_CONFIG_SYSROOT_DIR=/freebsd/{{ if eq .Arch \"amd64\" }}amd64{{ else }}aarch64{{ end }}",
+				"CGO_CFLAGS=" + target + " -isystem " + sysroot + "/usr/local/include",
+				"CGO_CXXFLAGS=" + target + " -isystem " + sysroot + "/usr/local/include",
+				"CGO_LDFLAGS=" + target + " -fuse-ld=lld",
+				"PKG_CONFIG=/usr/local/bin/freebsd-pkg-config",
+				"FREEBSD_SYSROOT=" + sysroot,
 			}
 		} else {
 			gb.Env = []string{"CGO_ENABLED=0"}
@@ -196,6 +219,10 @@ func (gp *GoPackage) Build(core utils.Core, name, version string, arch []string,
 
 	if cgo {
 		cmd.Via(&utils.Dockcross{})
+
+		if len(gp.Pkg) > 0 {
+			cmd.WithEnv("FREEBSD_PACKAGES=" + strings.Join(gp.Pkg, " "))
+		}
 	}
 
 	if err := core.Group("Building package", func() error { return cmd.Run() }); err != nil {
@@ -226,6 +253,12 @@ func (c *GoConfig) Hydrate(defaults GoConfig) {
 
 	if len(c.Before) == 0 {
 		c.Before = slices.Clone(defaults.Before)
+	}
+
+	c.Vendor = c.Vendor || defaults.Vendor
+
+	if len(c.Pkg) == 0 {
+		c.Pkg = slices.Clone(defaults.Pkg)
 	}
 
 	if len(c.Files) == 0 {

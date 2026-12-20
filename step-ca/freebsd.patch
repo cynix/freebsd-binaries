@@ -1,0 +1,16 @@
+diff --git a/vendor/github.com/go-piv/piv-go/v2/piv/pcsc_unix.go b/vendor/github.com/go-piv/piv-go/v2/piv/pcsc_unix.go
+--- a/vendor/github.com/go-piv/piv-go/v2/piv/pcsc_unix.go
++++ b/vendor/github.com/go-piv/piv-go/v2/piv/pcsc_unix.go
+@@ -20,11 +20,7 @@
+ // https://ludovicrousseau.blogspot.com/2010/04/pcsc-sample-in-c.html
+ 
+ // #cgo darwin LDFLAGS: -framework PCSC
+-// #cgo linux pkg-config: libpcsclite
+-// #cgo freebsd CFLAGS: -I/usr/local/include/
+-// #cgo freebsd CFLAGS: -I/usr/local/include/PCSC
+-// #cgo freebsd LDFLAGS: -L/usr/local/lib/
+-// #cgo freebsd LDFLAGS: -lpcsclite
++// #cgo linux freebsd pkg-config: libpcsclite
+ // #cgo openbsd CFLAGS: -I/usr/local/include/
+ // #cgo openbsd CFLAGS: -I/usr/local/include/PCSC
+ // #cgo openbsd LDFLAGS: -L/usr/local/lib/

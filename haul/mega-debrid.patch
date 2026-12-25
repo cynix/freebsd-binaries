@@ -1,0 +1,873 @@
+diff --git a/README.md b/README.md
+index 76fc026..116ef45 100644
+--- a/README.md
++++ b/README.md
+@@ -83,7 +83,7 @@ Radarr, Sonarr, Lidarr and Magazarr can send their downloads to Haul (0.1.24 or
+ FileQ · Filekeeper · Filer.net · FreeDlink · Gofile · Google Drive · Hitfile · IronFiles · Katfile ·
+ Keep2Share (with FileBoom and TezFiles) · KrakenFiles · MdiaLoad · MEGA · Mediafire · MegaUp · MultiUp ·
+ NitroFlare · RapidGator · RapidRAR · Send (send.now, send.cm, tusfiles, userscloud) · Turbobit,
+-and the multihosters Real-Debrid, AllDebrid, Debrid-Link and LinkSnappy with your account there.
++and the multihosters Real-Debrid, AllDebrid, Debrid-Link, LinkSnappy and Mega-Debrid with your account there.
+ 
+ Plus every direct HTTP(S) link. What works without an account, with one and for folders, and each hoster's domains:
+ [Hosters](https://firsttris.github.io/haul/hosters.html).
+@@ -113,7 +113,7 @@ flowchart LR
+ |---|---|---|
+ | JDownloader | Java desktop app with the widest hoster support | Built for the server: no VNC, no cloud remote, and as an AppImage on the desktop as well. Haul's plugins are based in part on JDownloader's and name the version they follow |
+ | pyLoad | Python download manager with a web UI, made for servers | Same idea, but one small binary, and plugins in TypeScript that an agent writes and repairs against the real hoster |
+-| A debrid service | Downloads through someone else's premium accounts, for a fee | Haul is the download manager on your own server; it can use a debrid account ([Real-Debrid, AllDebrid, Debrid-Link](https://firsttris.github.io/haul/hosters.html#multihosters)) next to your own accounts and free downloads |
++| A debrid service | Downloads through someone else's premium accounts, for a fee | Haul is the download manager on your own server; it can use a debrid account ([Real-Debrid, AllDebrid, Debrid-Link, Mega-Debrid](https://firsttris.github.io/haul/hosters.html#multihosters)) next to your own accounts and free downloads |
+ 
+ ## Quick start
+ 
+diff --git a/bun.lock b/bun.lock
+index e32917b..b95790d 100644
+--- a/bun.lock
++++ b/bun.lock
+@@ -209,6 +209,13 @@
+         "@haul/plugin-sdk": "workspace:*",
+       },
+     },
++    "plugins/mega-debrid": {
++      "name": "@haul/plugin-mega-debrid",
++      "version": "0.1.0",
++      "dependencies": {
++        "@haul/plugin-sdk": "workspace:*",
++      },
++    },
+     "plugins/megaup": {
+       "name": "@haul/plugin-megaup",
+       "version": "0.1.0",
+@@ -459,6 +466,8 @@
+ 
+     "@haul/plugin-mega": ["@haul/plugin-mega@workspace:plugins/mega"],
+ 
++    "@haul/plugin-mega-debrid": ["@haul/plugin-mega-debrid@workspace:plugins/mega-debrid"],
++
+     "@haul/plugin-megaup": ["@haul/plugin-megaup@workspace:plugins/megaup"],
+ 
+     "@haul/plugin-multiup": ["@haul/plugin-multiup@workspace:plugins/multiup"],
+diff --git a/crates/haul/src/engine/hoster_tests.rs b/crates/haul/src/engine/hoster_tests.rs
+index 76295ef..49e0f41 100644
+--- a/crates/haul/src/engine/hoster_tests.rs
++++ b/crates/haul/src/engine/hoster_tests.rs
+@@ -298,7 +298,7 @@ async fn rejected_account_is_checked_and_skipped() {
+                     kind: ErrorKind::Account,
+                     message: "limit".into(),
+                     wait_secs: None,
+-                    hoster_wide: false,
++                    scope: None,
+                     proxy_down: false,
+                 },
+             )
+diff --git a/crates/haul/src/engine/multihoster_tests.rs b/crates/haul/src/engine/multihoster_tests.rs
+index 954f9e7..783a315 100644
+--- a/crates/haul/src/engine/multihoster_tests.rs
++++ b/crates/haul/src/engine/multihoster_tests.rs
+@@ -273,6 +273,29 @@ async fn a_paused_multihoster_lets_links_of_account_hosters_wait() {
+     e.shutdown().await;
+ }
+ 
++#[tokio::test(flavor = "multi_thread")]
++async fn a_multihoster_can_queue_the_link_without_falling_back() {
++    let seen = Arc::new(Mutex::new(Vec::new()));
++    let base = file_server(seen.clone()).await;
++    let dir = tempfile::tempdir().unwrap();
++    let multi = r#"if (!ctx.cookies.get(link)) {
++        ctx.cookies.set(link, "tried=1; Path=/");
++        throw Object.assign(new Error("file not ready"), { haulKind: "temporary", haulWait: 2, haulScope: "multihoster" });
++    }"#;
++    let e = setup(dir.path(), &base, "", multi).await;
++    add_account(&e, "mh", "me").await;
++
++    let first = download(&e, "https://h.test/f/1", status::QUEUED).await;
++    let waiting = until_error(&e, first.id).await;
++    assert_eq!(waiting.status, status::QUEUED);
++    assert_eq!(waiting.attempts, 0);
++    assert!(waiting.retry_at.is_some());
++
++    wait_for(&e, first.id, status::FINISHED).await;
++    assert_eq!(*seen.lock().unwrap(), ["mh https://h.test/f/1"]);
++    e.shutdown().await;
++}
++
+ /// Makes the account's list of hosters `hosts` (SQL value) and its last check a day old.
+ async fn age_account(e: &Engine, id: i64, hosts: Option<&str>) {
+     sqlx::query("UPDATE accounts SET hosts = ?, checked_at = ? WHERE id = ?")
+diff --git a/crates/haul/src/engine/resolve.rs b/crates/haul/src/engine/resolve.rs
+index c4e0bba..d1f4a61 100644
+--- a/crates/haul/src/engine/resolve.rs
++++ b/crates/haul/src/engine/resolve.rs
+@@ -14,7 +14,7 @@ use super::worker::{cancellable, save_plugin_pages, Failure};
+ use super::{Engine, Slot};
+ use crate::captcha::Password;
+ use crate::db::Download;
+-use crate::plugins::{AccountCreds, ErrorKind, Job, Plugin, PluginError, Resolved};
++use crate::plugins::{AccountCreds, ErrorKind, ErrorScope, Job, Plugin, PluginError, Resolved};
+ use crate::proxy::ProxyProfile;
+ 
+ /// The direct URL, the client that fetches it (with the plugin's cookies) and its connection limit.
+@@ -73,6 +73,13 @@ pub(super) async fn resolve(
+             Err(e) if e.proxy_down => {
+                 return Err(e.into());
+             }
++            Err(e)
++                if e.kind == ErrorKind::Temporary
++                    && e.scope == Some(ErrorScope::Multihoster)
++                    && e.wait_secs.is_some() =>
++            {
++                return Err(e.into());
++            }
+             Err(e) => {
+                 tracing::info!(
+                     id = d.id,
+@@ -186,7 +193,7 @@ fn wait_for_pause(until: i64, message: String) -> Failure {
+ 
+ /// A multihoster's limit holds for the multihoster, not for every download of the hoster.
+ fn multihoster_failure(mut e: PluginError) -> Failure {
+-    e.hoster_wide = false;
++    e.scope = None;
+     e.into()
+ }
+ 
+diff --git a/crates/haul/src/engine/worker.rs b/crates/haul/src/engine/worker.rs
+index eac0ad1..2f3e2c5 100644
+--- a/crates/haul/src/engine/worker.rs
++++ b/crates/haul/src/engine/worker.rs
+@@ -22,7 +22,7 @@ use super::transfer::{is_range_from, Transfer};
+ use super::{Engine, Progress, PHASE_DOWNLOAD, PHASE_HASHING, PHASE_HASH_WAIT};
+ use crate::db::{self, status, Download, Segment};
+ use crate::events::Topic;
+-use crate::plugins::{ErrorKind, PluginError};
++use crate::plugins::{ErrorKind, ErrorScope, PluginError};
+ use crate::scripts::Event;
+ use crate::util::{self, now_ms};
+ 
+@@ -74,7 +74,9 @@ impl From<PluginError> for Failure {
+     fn from(e: PluginError) -> Self {
+         match e.kind {
+             ErrorKind::Offline => Failure::Offline(e.message),
+-            ErrorKind::Temporary if e.wait_secs.is_some() && e.hoster_wide => {
++            ErrorKind::Temporary
++                if e.wait_secs.is_some() && e.scope == Some(ErrorScope::Hoster) =>
++            {
+                 Failure::HosterWait(e.message, e.wait_secs.unwrap_or_default())
+             }
+             ErrorKind::Temporary if e.wait_secs.is_some() => {
+diff --git a/crates/haul/src/plugins/host.rs b/crates/haul/src/plugins/host.rs
+index c1a9e5c..80ac86b 100644
+--- a/crates/haul/src/plugins/host.rs
++++ b/crates/haul/src/plugins/host.rs
+@@ -91,6 +91,8 @@ struct HttpReq {
+     /// load it): Drive's quick link check answers `application/binary` (2026-09-30).
+     #[serde(default)]
+     page: bool,
++    #[serde(default)]
++    sensitive: bool,
+ }
+ 
+ fn yes() -> bool {
+@@ -278,9 +280,22 @@ async fn fetch_image(
+     ))
+ }
+ 
+-#[expect(clippy::too_many_lines, reason = "older than the check, to be split")]
+-async fn do_http(clients: &HttpClients, raw: &str) -> Result<HttpResp> {
++async fn do_http(clients: &HttpClients, raw: &str, key: Option<&str>) -> Result<HttpResp> {
+     let req: HttpReq = serde_json::from_str(raw)?;
++    let capture = key
++        .filter(|_| !req.sensitive)
++        .map(|key| (key, req.method.clone()));
++    let resp = request_http(clients, req).await?;
++
++    if let Some((key, method)) = capture {
++        record_page(key, &method, &resp);
++    }
++
++    Ok(resp)
++}
++
++#[expect(clippy::too_many_lines, reason = "older than the check, to be split")]
++async fn request_http(clients: &HttpClients, req: HttpReq) -> Result<HttpResp> {
+     let client = if req.follow_redirects {
+         &clients.follow
+     } else {
+@@ -376,7 +391,10 @@ async fn do_http(clients: &HttpClients, raw: &str) -> Result<HttpResp> {
+         }
+     }
+     let body = String::from_utf8_lossy(&body).into_owned();
+-    if method == reqwest::Method::GET && crate::cloudflare::is_challenge(status, &headers, &body) {
++    if !req.sensitive
++        && method == reqwest::Method::GET
++        && crate::cloudflare::is_challenge(status, &headers, &body)
++    {
+         if let Some(solver) = crate::cloudflare::solver() {
+             // The solver's cf_clearance is tied to the IP that solved it: through a proxy it
+             // would not be valid, and the solver itself does not go through the proxy.
+@@ -440,6 +458,13 @@ pub enum ErrorKind {
+     Fatal,
+ }
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
++#[serde(rename_all = "lowercase")]
++pub enum ErrorScope {
++    Hoster,
++    Multihoster,
++}
++
+ #[derive(Debug, thiserror::Error)]
+ #[error("{message}")]
+ pub struct PluginError {
+@@ -447,8 +472,7 @@ pub struct PluginError {
+     pub message: String,
+     /// Seconds until the next try, when the hoster said (`TemporaryError(msg, seconds)`).
+     pub wait_secs: Option<u64>,
+-    /// The wait holds for every download from this hoster (`HosterLimitError`).
+-    pub hoster_wide: bool,
++    pub scope: Option<ErrorScope>,
+     /// The call's proxy profile could not be reached: neither the hoster nor the plugin failed.
+     pub proxy_down: bool,
+ }
+@@ -459,7 +483,7 @@ impl PluginError {
+             kind: ErrorKind::Fatal,
+             message: message.into(),
+             wait_secs: None,
+-            hoster_wide: false,
++            scope: None,
+             proxy_down: false,
+         }
+     }
+@@ -472,7 +496,7 @@ struct InvokeResult {
+     kind: Option<ErrorKind>,
+     message: Option<String>,
+     wait: Option<f64>,
+-    scope: Option<String>,
++    scope: Option<ErrorScope>,
+ }
+ 
+ async fn new_context() -> Result<(AsyncRuntime, AsyncContext)> {
+@@ -583,7 +607,7 @@ async fn invoke_timed(
+                         kind: ErrorKind::Temporary,
+                         message: crate::msg!("server_plugin_timeout"),
+                         wait_secs: None,
+-                        hoster_wide: false,
++                        scope: None,
+                         proxy_down: false,
+                     });
+                 }
+@@ -598,7 +622,7 @@ async fn invoke_timed(
+                 kind: ErrorKind::Temporary,
+                 message: crate::msg!("server_plugin_timeout"),
+                 wait_secs: None,
+-                hoster_wide: false,
++                scope: None,
+                 proxy_down: false,
+             });
+         }
+@@ -617,7 +641,7 @@ async fn invoke_timed(
+                 .wait
+                 .filter(|w| *w > 0.0)
+                 .map(|w| (w.ceil() as u64).min(86_400)),
+-            hoster_wide: res.scope.as_deref() == Some("hoster"),
++            scope: res.scope,
+             proxy_down: false,
+         })
+     }
+@@ -671,14 +695,8 @@ async fn invoke_inner(
+                 Func::from(Async(move |req: String| {
+                     let (c, key) = (c.clone(), key.clone());
+                     async move {
+-                        match do_http(&c, &req).await {
+-                            Ok(r) => {
+-                                let method = serde_json::from_str::<HttpReq>(&req).map(|q| q.method).unwrap_or_default();
+-                                if let Some(key) = &key {
+-                                    record_page(key, &method, &r);
+-                                }
+-                                serde_json::to_string(&r).unwrap_or_default()
+-                            }
++                        match do_http(&c, &req, key.as_deref()).await {
++                            Ok(r) => serde_json::to_string(&r).unwrap_or_default(),
+                             Err(e) => serde_json::json!({ "error": format!("{e:#}") }).to_string(),
+                         }
+                     }
+@@ -1401,9 +1419,10 @@ mod cookie_and_file_tests {
+         let code = r#"
+             var __plugin = { default: { id: "c", version: 1, matches: [],
+                 async resolve(base, ctx) {
++                    const privatePage = await ctx.http.get(base + "/page", { sensitive: true });
+                     const first = await ctx.http.get(base + "/page", { headers: { "User-Agent": "PluginUA" } });
+                     const second = await ctx.http.get(base + "/page", { headers: { "User-Agent": "PluginUA" } });
+-                    return { url: [first.status, first.body, second.status, second.body, ctx.cookies.get(base)].join("|") };
++                    return { url: [privatePage.status, first.status, first.body, second.status, second.body, ctx.cookies.get(base)].join("|") };
+                 },
+             }};
+         "#;
+@@ -1418,7 +1437,7 @@ mod cookie_and_file_tests {
+         .await
+         .unwrap();
+         crate::cloudflare::set_test_solver(None);
+-        assert_eq!(v["url"], "200|solved page|200|the page|cf_clearance=OK");
++        assert_eq!(v["url"], "403|200|solved page|200|the page|cf_clearance=OK");
+         assert_eq!(
+             crate::cloudflare::user_agent_for(&format!("{base}/file.bin")).as_deref(),
+             Some("Mozilla/5.0 SolverBrowser")
+@@ -1670,7 +1689,7 @@ mod empty_post_tests {
+             let raw = format!(
+                 r#"{{"method":"POST","url":"http://{addr}/uc?id=x",{body}"headers":{{}}}}"#
+             );
+-            let res = do_http(&clients, &raw).await.unwrap();
++            let res = do_http(&clients, &raw, None).await.unwrap();
+             assert_eq!(res.status, 200);
+         }
+         for head in server.await.unwrap() {
+@@ -1678,6 +1697,58 @@ mod empty_post_tests {
+             assert!(head.contains("\r\ncontent-length: 0\r\n"), "{head}");
+         }
+     }
++
++    #[tokio::test]
++    async fn sensitive_requests_are_omitted_from_debug_captures() {
++        let _debug = tracing::subscriber::set_default(
++            tracing_subscriber::fmt()
++                .with_max_level(tracing::Level::DEBUG)
++                .with_writer(std::io::sink)
++                .finish(),
++        );
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let addr = listener.local_addr().unwrap();
++        let server = tokio::spawn(async move {
++            let router =
++                axum::Router::new().route("/", axum::routing::get(|| async { "response" }));
++            axum::serve(listener, router).await.unwrap();
++        });
++        let clients = HttpClients {
++            follow: Client::new(),
++            no_follow: Client::new(),
++            jar: None,
++            agents: Default::default(),
++            proxy: None,
++        };
++        let base = format!("http://{addr}/");
++        let code = r#"
++            var __plugin = { default: {
++                async resolve(base, ctx) {
++                    const privatePage = await ctx.http.get(base + '?private', { sensitive: true });
++                    const publicPage = await ctx.http.get(base + '?public');
++                    return [privatePage.body, publicPage.body];
++                },
++            }};
++        "#;
++
++        let value = invoke(
++            "sensitive-test",
++            code,
++            "resolve",
++            serde_json::json!([base]),
++            serde_json::json!({}),
++            clients,
++        )
++        .await
++        .unwrap();
++        assert_eq!(value, serde_json::json!(["response", "response"]));
++
++        let pages = take_pages("sensitive-test", &base);
++        assert_eq!(pages.len(), 1);
++        assert_eq!(pages[0].url, format!("{base}?public"));
++        server.abort();
++    }
++
+     /// A binary answer is a file unless the plugin wants the page (Drive's quick link check
+     /// comes as `application/binary` after a 307, 2026-09-30).
+     #[tokio::test]
+@@ -1709,6 +1780,7 @@ mod empty_post_tests {
+         let file = do_http(
+             &clients,
+             &format!(r#"{{"method":"POST","url":"{url}","body":""}}"#),
++            None,
+         )
+         .await
+         .unwrap();
+@@ -1716,6 +1788,7 @@ mod empty_post_tests {
+         let page = do_http(
+             &clients,
+             &format!(r#"{{"method":"POST","url":"{url}","body":"","page":true}}"#),
++            None,
+         )
+         .await
+         .unwrap();
+diff --git a/crates/haul/src/plugins/mod.rs b/crates/haul/src/plugins/mod.rs
+index 1a5d54b..dee1e83 100644
+--- a/crates/haul/src/plugins/mod.rs
++++ b/crates/haul/src/plugins/mod.rs
+@@ -15,7 +15,7 @@ use crate::proxy::ProxyProfile;
+ use reqwest_cookie_store::CookieStoreMutex;
+ use serde::{Deserialize, Serialize};
+ 
+-pub use host::{ErrorKind, HttpClients, PluginError};
++pub use host::{ErrorKind, ErrorScope, HttpClients, PluginError};
+ 
+ use crate::db::Account;
+ 
+@@ -647,7 +647,7 @@ impl PluginManager {
+                         kind: ErrorKind::Temporary,
+                         message: crate::msg!("server_proxy_unreachable", proxy = name),
+                         wait_secs: Some(PROXY_RETRY_SECS),
+-                        hoster_wide: false,
++                        scope: None,
+                         proxy_down: true,
+                     }
+                 }
+diff --git a/crates/haul/src/plugins/prelude.js b/crates/haul/src/plugins/prelude.js
+index e2f3703..ee9f3d8 100644
+--- a/crates/haul/src/plugins/prelude.js
++++ b/crates/haul/src/plugins/prelude.js
+@@ -31,6 +31,7 @@
+       followRedirects: opts.followRedirects !== false,
+       timeoutMs: opts.timeoutMs || 60000,
+       page: opts.page === true,
++      sensitive: opts.sensitive === true,
+     };
+     if (opts.json !== undefined) req.json = opts.json;
+     else if (opts.form !== undefined) req.form = toHeaderMap(opts.form);
+@@ -191,7 +192,7 @@
+         kind: (e && e.haulKind) || 'fatal',
+         message: String((e && e.message) || e),
+         wait: (e && typeof e.haulWait === 'number' && e.haulWait > 0) ? e.haulWait : undefined,
+-        scope: (e && e.haulScope === 'hoster') ? 'hoster' : undefined,
++        scope: (e && (e.haulScope === 'hoster' || e.haulScope === 'multihoster')) ? e.haulScope : undefined,
+       });
+     }
+   };
+diff --git a/crates/haul/src/probe.rs b/crates/haul/src/probe.rs
+index dee629b..8f7712f 100644
+--- a/crates/haul/src/probe.rs
++++ b/crates/haul/src/probe.rs
+@@ -886,7 +886,7 @@ mod tests {
+                 kind,
+                 message: m.into(),
+                 wait_secs: None,
+-                hoster_wide: false,
++                scope: None,
+                 proxy_down: false,
+             })
+             .0
+diff --git a/docs/hosters.md b/docs/hosters.md
+index c791a7c..3d3288f 100644
+--- a/docs/hosters.md
++++ b/docs/hosters.md
+@@ -39,6 +39,7 @@ Every hoster is a plugin. Direct HTTP(S) links work without a plugin.
+ | LinkSnappy ([multihoster](#multihosters)) | – | Elite account: the hosters LinkSnappy supports, download not tested | – |
+ | MdiaLoad | ✅ countdown, Turnstile in the browser, download after it not tested | premium login (or `xfss` cookie), not tested | – |
+ | MEGA | ✅ free transfer quota | Pro account (no 2FA yet) | ✅ |
++| Mega-Debrid ([multihoster](#multihosters)) | – | premium login: the hosters Mega-Debrid supports | – |
+ | Mediafire | ✅ | e-mail and password | ✅ |
+ | MegaUp | ✅ countdown, [Cloudflare solver](cloudflare.md) | – | – |
+ | MultiUp ([mirrors](#hoster-notes)) | ✅ becomes the links of its hosters | – | ✅ projects |
+@@ -67,6 +68,7 @@ The plugins also recognise the other domains of these hosters:
+ | MdiaLoad | down.mdiaload.com |
+ | MEGA | mega.nz, mega.co.nz |
+ | Mediafire | mediafire.com, mfi.re |
++| Mega-Debrid | mega-debrid.eu |
+ | MultiUp | multiup.io, multiup.eu, multiup.org, goflix.sbs |
+ | NitroFlare | nitroflare.com, nitroflare.net, nitro.download |
+ | RapidGator | rapidgator.net, rg.to, rapidgator.asia |
+@@ -92,6 +94,7 @@ Add accounts under **Accounts & plugins**. Each plugin says there what it expect
+ | Real-Debrid (multihoster) | any name | private API token from real-debrid.com/apitoken |
+ | AllDebrid (multihoster) | any name | API key from alldebrid.com/apikeys |
+ | LinkSnappy (multihoster) | user name | password |
++| Mega-Debrid (multihoster) | user name | password |
+ | Gofile | – | API token from your profile |
+ | Mediafire | e-mail | password |
+ | Alfafile, Filer.net, Hitfile, KrakenFiles, NitroFlare, RapidGator, Turbobit | e-mail | password |
+@@ -116,10 +119,9 @@ optional line `User-Agent: …` makes Haul use the same browser identity.
+ ## Multihosters
+ 
+ A multihoster (debrid service) downloads links of many hosters through one account. Haul supports
+-**Real-Debrid**, **AllDebrid**, **Debrid-Link** and **LinkSnappy**: add the API key (LinkSnappy: user
+-name and password) under **Accounts & plugins**, and
+-the account shows the hosters it downloads from. Haul asks the service for that list when the
+-account is checked, and again every 12 hours. AllDebrid also downloads from video sites such as
++**Real-Debrid**, **AllDebrid**, **Debrid-Link**, **LinkSnappy** and **Mega-Debrid**. Add your account
++under **Accounts & plugins** to see the hosters it downloads from. Haul asks the service for that
++list when the account is checked, and again every 12 hours. AllDebrid also downloads from video sites such as
+ YouTube or Vimeo, always in the best quality it offers; while it prepares a video, Haul waits up to
+ 3 minutes and otherwise tries again later.
+ 
+@@ -136,6 +138,9 @@ multihoster cannot take a link right now (daily limit for that hoster, hoster do
+ the link goes on to the next step, and that hoster is left out at that multihoster for the time the
+ service names.
+ 
++When Mega-Debrid cannot generate a download URL, Haul queues the link for another attempt in five
++minutes. Pause the download to stop those retries.
++
+ Debrid services are meant for downloads from your own internet connection, which is where Haul runs
+ on a home server. Some refuse requests from servers in data centres or from VPNs; Haul then shows the
+ service's error at the download.
+diff --git a/docs/plugins.md b/docs/plugins.md
+index b33a469..e1a982c 100644
+--- a/docs/plugins.md
++++ b/docs/plugins.md
+@@ -70,7 +70,7 @@ one from `crawl` or `check`.
+ 
+ | | |
+ |---|---|
+-| `ctx.http.get/post/request` | HTTP with one cookie jar per account; the login survives between calls and restarts. Options: `headers`, `followRedirects`, `form`, `json`, `body`, `timeoutMs`, `page` (read the answer as a page even if its headers say it is a file). |
++| `ctx.http.get/post/request` | HTTP with one cookie jar per account; the login survives between calls and restarts. Options: `headers`, `followRedirects`, `form`, `json`, `body`, `timeoutMs`, `page` (read the answer as a page even if its headers say it is a file), `sensitive` (skip debug captures and the Cloudflare solver for requests that carry secrets). |
+ | `ctx.cookies.get/set` | the jar directly |
+ | `ctx.account.get()` | `{ id, user, secret }` or `null` |
+ | `ctx.password.get({ wrong? })` | the download password; asks the user if none is stored. `wrong: true` forgets the rejected one and asks again. `withPassword(ctx, name, attempt)` gives up to three attempts. |
+@@ -110,6 +110,7 @@ one from `crawl` or `check`.
+ | `OfflineError` | file gone; no retry |
+ | `TemporaryError(message, seconds?)` | try again later; with seconds, exactly then and not counted as a failure |
+ | `HosterLimitError(message, seconds)` | the whole hoster is limited (IP limit, free slots); all its downloads wait |
++| `MultihosterWaitError(message, seconds)` | queue the link for another multihoster attempt after the wait |
+ | `AccountError` | the account is wrong or expired; during a download Haul then runs `checkAccount` again and drops the account if that fails too |
+ | `PluginError('fatal', message)` | give up |
+ 
+@@ -119,8 +120,9 @@ A plugin with `multihoster: true` has no links of its own (`matches: []`). Its `
+ the domains the account can download from in `hosts`; Haul stores them and checks the account again
+ every 12 hours. Its `resolve` then gets links of those hosters, when the user has no premium account
+ of the hoster itself, and returns the direct URL as any plugin does. A `TemporaryError` with seconds
+-leaves the hoster out at this account for that time; any error hands the link on to the next
+-multihoster or the hoster's own plugin. See `plugins/debrid-link`.
++leaves the hoster out at this account for that time and hands the link on to the next multihoster
++or the hoster's own plugin. `MultihosterWaitError` queues the link for another attempt and leaves
++its retry count unchanged. See `plugins/debrid-link` and `plugins/mega-debrid`.
+ 
+ ## XFileSharing sites
+ 
+diff --git a/packages/plugin-sdk/src/index.ts b/packages/plugin-sdk/src/index.ts
+index f3a1d7b..24331bb 100644
+--- a/packages/plugin-sdk/src/index.ts
++++ b/packages/plugin-sdk/src/index.ts
+@@ -22,6 +22,8 @@ export interface HttpOptions {
+    * default an attachment or a binary content type counts as a file and its body is not read.
+    */
+   page?: boolean;
++  /** Keep this request out of plugin debug captures and the Cloudflare solver. */
++  sensitive?: boolean;
+ }
+ 
+ export interface HttpRequest extends HttpOptions {
+@@ -412,6 +414,15 @@ export class TemporaryError extends PluginError {
+   }
+ }
+ 
++/** Queues the link for another multihoster attempt after the wait. */
++export class MultihosterWaitError extends TemporaryError {
++  readonly haulScope = 'multihoster';
++
++  constructor(message: Message, waitSeconds: number) {
++    super(message, waitSeconds);
++  }
++}
++
+ /**
+  * A limit of the hoster for this connection, not for one file: waits between free downloads,
+  * "one download at a time", IP locks, no free slots (JD: ERROR_IP_BLOCKED and
+diff --git a/plugins/mega-debrid/package.json b/plugins/mega-debrid/package.json
+new file mode 100644
+index 0000000..21d8c5e
+--- /dev/null
++++ b/plugins/mega-debrid/package.json
+@@ -0,0 +1,13 @@
++{
++  "name": "@haul/plugin-mega-debrid",
++  "version": "0.1.0",
++  "private": true,
++  "license": "GPL-3.0-or-later",
++  "type": "module",
++  "scripts": {
++    "typecheck": "tsc -p ."
++  },
++  "dependencies": {
++    "@haul/plugin-sdk": "workspace:*"
++  }
++}
+diff --git a/plugins/mega-debrid/src/index.ts b/plugins/mega-debrid/src/index.ts
+new file mode 100644
+index 0000000..9f60cb1
+--- /dev/null
++++ b/plugins/mega-debrid/src/index.ts
+@@ -0,0 +1,137 @@
++/**
++ * Mega-Debrid API: https://www.mega-debrid.eu/index.php?page=api
++ * JDownloader MegaDebridEu r54377 and pyLoad MegaDebridEu account 0.38 / downloader 0.60.
++ * Use the public host list as JDownloader does and renew rejected tokens as pyLoad does.
++ */
++import type { Ctx } from '@haul/plugin-sdk';
++import { AccountError, definePlugin, MultihosterWaitError, memo, TemporaryError } from '@haul/plugin-sdk';
++
++const API = 'https://www.mega-debrid.eu/api.php';
++const RETRY = 5 * 60;
++
++interface Answer {
++  response_code: string;
++  token?: string;
++  vip_end?: number | string;
++  hosters?: { status?: string; domains?: string[] }[];
++  debridLink?: string;
++}
++
++async function api(ctx: Ctx, action: string, form?: Record<string, string>): Promise<Answer> {
++  const res = await ctx.http
++    .request({
++      method: form ? 'POST' : 'GET',
++      url: `${API}?action=${action}`,
++      form,
++      headers: { Accept: 'application/json' },
++      followRedirects: false,
++      sensitive: true,
++    })
++    .catch(() => {
++      throw new MultihosterWaitError({ de: 'Mega-Debrid: API nicht erreichbar', en: 'Mega-Debrid: API unreachable' }, 60);
++    });
++  if (res.status === 401 && action.startsWith('connectUser&')) throw invalidLogin();
++  if (res.status === 405) throw blockedIp();
++
++  try {
++    const answer = res.json<Answer | null>();
++    if (answer?.response_code === 'UNALLOWED_IP') throw blockedIp();
++    if (typeof answer?.response_code === 'string') return answer;
++  } catch (error) {
++    if (error instanceof TemporaryError) throw error;
++  }
++
++  throw new MultihosterWaitError({ de: 'Mega-Debrid: ungültige API-Antwort', en: 'Mega-Debrid: invalid API response' }, 60);
++}
++
++function invalidLogin(): AccountError {
++  return new AccountError({ de: 'Mega-Debrid: Benutzername oder Passwort ungültig', en: 'Mega-Debrid: invalid username or password' });
++}
++
++function blockedIp(): TemporaryError {
++  return new TemporaryError({ de: 'Mega-Debrid: IP-Adresse nicht zugelassen', en: 'Mega-Debrid: IP address not allowed' }, RETRY);
++}
++
++async function login(ctx: Ctx) {
++  const account = ctx.account.get();
++  if (!account?.user || !account.secret) {
++    throw new AccountError({ de: 'Mega-Debrid: Benutzername und Passwort erforderlich', en: 'Mega-Debrid: username and password required' });
++  }
++
++  const answer = await api(ctx, `connectUser&login=${encodeURIComponent(account.user)}&password=${encodeURIComponent(account.secret)}`);
++  if (answer.response_code === 'UNKNOWN_USER') throw invalidLogin();
++  if (answer.response_code !== 'ok' || !answer.token) {
++    throw new MultihosterWaitError({ de: 'Mega-Debrid: Anmeldung fehlgeschlagen', en: 'Mega-Debrid: login failed' }, RETRY);
++  }
++
++  const expiry = Number(answer.vip_end) * 1000;
++  const validUntil = Number.isSafeInteger(expiry) && expiry > 0 ? expiry : undefined;
++  const secondsLeft = Math.ceil(((validUntil ?? 0) - Date.now()) / 1000);
++  const token = encodeURIComponent(answer.token);
++  memo.set(ctx, API, 'token', token, Math.max(0, secondsLeft));
++
++  return { token, premium: secondsLeft > 0, validUntil };
++}
++
++async function premiumToken(ctx: Ctx): Promise<string> {
++  const { token, premium } = await login(ctx);
++  if (!premium) {
++    throw new AccountError({ de: 'Mega-Debrid: Premium-Konto erforderlich', en: 'Mega-Debrid: premium account required' });
++  }
++
++  return token;
++}
++
++export default definePlugin({
++  id: 'mega-debrid',
++  name: 'Mega-Debrid',
++  version: 2,
++  matches: [],
++  domains: ['mega-debrid.eu'],
++  multihoster: true,
++  accountRequired: true,
++  account: {
++    userLabel: { de: 'Benutzername', en: 'Username' },
++    secretLabel: { de: 'Passwort', en: 'Password' },
++    help: {
++      de: 'Benutzername und Passwort eines Premium-Kontos bei mega-debrid.eu.',
++      en: 'Username and password for a premium account at mega-debrid.eu.',
++    },
++  },
++
++  async checkAccount(ctx) {
++    const { premium, validUntil } = await login(ctx);
++    if (!premium) return { valid: true, premium, validUntil, hosts: [] };
++
++    const answer = await api(ctx, 'getHostersList');
++    if (answer.response_code !== 'ok' || !Array.isArray(answer.hosters)) {
++      throw new TemporaryError({ de: 'Mega-Debrid: Hosterliste nicht abrufbar', en: 'Mega-Debrid: host list unavailable' }, 60);
++    }
++
++    const hosts = answer.hosters.filter((host) => host.status === 'up').flatMap((host) => host.domains ?? []);
++    return { valid: true, premium, validUntil, hosts };
++  },
++
++  async resolve(link, ctx) {
++    const token = memo.get(ctx, API, 'token') || (await premiumToken(ctx));
++    const password = await ctx.password.saved();
++    const form: Record<string, string> = password ? { link, password } : { link };
++    const generate = (token: string) => api(ctx, `getLink&token=${token}`, form);
++    const first = await generate(token);
++    const answer = first.response_code === 'TOKEN_ERROR' ? await generate(await premiumToken(ctx)) : first;
++
++    if (answer.response_code === 'UNRESTRICTING_ERROR_1') {
++      throw new MultihosterWaitError(
++        { de: 'Mega-Debrid: kein Server für diesen Hoster verfügbar', en: 'Mega-Debrid: no server available for this host' },
++        RETRY,
++      );
++    }
++
++    const url = answer.debridLink;
++    if (answer.response_code !== 'ok' || typeof url !== 'string' || !/^https?:\/\/[^/\s]/i.test(url)) {
++      throw new MultihosterWaitError({ de: 'Mega-Debrid: kein Download-Link erhalten', en: 'Mega-Debrid: no download link received' }, RETRY);
++    }
++
++    return { url };
++  },
++});
+diff --git a/plugins/mega-debrid/test/mega-debrid.test.ts b/plugins/mega-debrid/test/mega-debrid.test.ts
+new file mode 100644
+index 0000000..569ad14
+--- /dev/null
++++ b/plugins/mega-debrid/test/mega-debrid.test.ts
+@@ -0,0 +1,127 @@
++import { AccountError, TemporaryError } from '@haul/plugin-sdk';
++import { fakeCtx } from '@haul/plugin-sdk/testing';
++import { describe, expect, it } from 'vitest';
++import plugin from '../src/index';
++
++const API = 'https://www.mega-debrid.eu/api.php';
++const LOGIN = `GET ${API}?action=connectUser`;
++const HOSTS = `GET ${API}?action=getHostersList`;
++const GENERATE = `POST ${API}?action=getLink&token=`;
++const ACCOUNT = { id: 1, user: 'user+name', secret: 'p&ss +word' };
++const LINK = 'https://files.example.com/f/abc?x=1&y=2';
++const DIRECT = 'https://s1.mega-debrid.eu/download/file/abc';
++const EXPIRY = 4102444800;
++
++const json = (fields: object) => ({ body: JSON.stringify({ response_code: 'ok', ...fields }) });
++const login = (token: string) => json({ token, vip_end: String(EXPIRY) });
++
++it('registers as an account-only multihoster', () => {
++  expect(plugin).toMatchObject({ name: 'Mega-Debrid', domains: ['mega-debrid.eu'], matches: [], accountRequired: true, multihoster: true });
++});
++
++describe('account checks', () => {
++  it('uses encoded credentials, reports the expiry and lists domains of available hosters', async () => {
++    const ctx = fakeCtx(
++      {
++        [LOGIN]: login('sample'),
++        [HOSTS]: json({
++          hosters: [
++            { status: 'up', domains: ['files.example.com', 'mirror.example.com'] },
++            { status: 'down', domains: ['down.example.com'] },
++            { status: 'up' },
++          ],
++        }),
++      },
++      ACCOUNT,
++    );
++
++    await expect(plugin.checkAccount?.(ctx)).resolves.toEqual({
++      valid: true,
++      premium: true,
++      validUntil: EXPIRY * 1000,
++      hosts: ['files.example.com', 'mirror.example.com'],
++    });
++    expect(ctx.requests).toMatchObject([
++      { method: 'GET', sensitive: true, followRedirects: false },
++      { method: 'GET', url: `${API}?action=getHostersList`, sensitive: true },
++    ]);
++    expect(Object.fromEntries(new URL(ctx.requests[0].url).searchParams)).toEqual({
++      action: 'connectUser',
++      login: ACCOUNT.user,
++      password: ACCOUNT.secret,
++    });
++  });
++
++  it.each([0, 946684800])('does not advertise hosts for a free or expired account (expiry %i)', async (vip_end) => {
++    const ctx = fakeCtx({ [LOGIN]: json({ token: 'sample', vip_end }) }, ACCOUNT);
++
++    await expect(plugin.checkAccount?.(ctx)).resolves.toMatchObject({ valid: true, premium: false, hosts: [] });
++    expect(ctx.requests).toHaveLength(1);
++  });
++
++  it('classifies rejected credentials as an account error', async () => {
++    const ctx = fakeCtx({ [LOGIN]: json({ response_code: 'UNKNOWN_USER' }) }, ACCOUNT);
++
++    await expect(plugin.checkAccount?.(ctx)).rejects.toBeInstanceOf(AccountError);
++  });
++
++  it.each([json({ response_code: 'UNALLOWED_IP' }), { status: 405, body: 'Method Not Allowed' }])('treats an IP block as temporary', async (response) => {
++    const ctx = fakeCtx({ [LOGIN]: response }, ACCOUNT);
++
++    await expect(plugin.checkAccount?.(ctx)).rejects.toMatchObject({ haulKind: 'temporary', haulWait: 300 });
++  });
++});
++
++describe('link resolution', () => {
++  it('reuses the account token and forwards the original link and its saved password', async () => {
++    const ctx = fakeCtx(
++      {
++        [LOGIN]: login('sample+/='),
++        [HOSTS]: json({ hosters: [] }),
++        [GENERATE]: json({ debridLink: DIRECT }),
++      },
++      ACCOUNT,
++    );
++    ctx.savedPassword = 'file password';
++    await plugin.checkAccount?.(ctx);
++
++    await expect(plugin.resolve(LINK, ctx)).resolves.toEqual({ url: DIRECT });
++    expect(ctx.requests).toHaveLength(3);
++    expect(ctx.requests[2]).toMatchObject({
++      method: 'POST',
++      form: { link: LINK, password: 'file password' },
++      sensitive: true,
++      followRedirects: false,
++    });
++    expect(new URL(ctx.requests[2].url).searchParams.get('token')).toBe('sample+/=');
++  });
++
++  it('renews a rejected token and retries the same form once', async () => {
++    const ctx = fakeCtx(
++      { [LOGIN]: login('fresh'), [`${GENERATE}stale`]: json({ response_code: 'TOKEN_ERROR' }), [`${GENERATE}fresh`]: json({ debridLink: DIRECT }) },
++      ACCOUNT,
++    );
++    ctx.jar.set('haul_token', 'stale');
++
++    await expect(plugin.resolve(LINK, ctx)).resolves.toEqual({ url: DIRECT });
++    expect(ctx.requests).toMatchObject([
++      { method: 'POST', url: `${API}?action=getLink&token=stale`, form: { link: LINK } },
++      { method: 'GET', url: expect.stringContaining('action=connectUser') },
++      { method: 'POST', url: `${API}?action=getLink&token=fresh`, form: { link: LINK } },
++    ]);
++  });
++
++  it.each([json({ response_code: 'UNRESTRICTING_ERROR_1' }), json({})])('queues another multihoster attempt when no link is available', async (response) => {
++    const ctx = fakeCtx({ [LOGIN]: login('sample'), [`${GENERATE}sample`]: response }, ACCOUNT);
++
++    await expect(plugin.resolve(LINK, ctx)).rejects.toMatchObject({ haulKind: 'temporary', haulScope: 'multihoster', haulWait: 300 });
++  });
++
++  it('reports malformed API responses without exposing their content', async () => {
++    const ctx = fakeCtx({ [LOGIN]: { body: 'Unexpected response with private account data' } }, ACCOUNT);
++
++    const result = plugin.resolve(LINK, ctx);
++    await expect(result).rejects.toBeInstanceOf(TemporaryError);
++    await expect(result).rejects.not.toThrow('private account data');
++  });
++});
+diff --git a/plugins/mega-debrid/tsconfig.json b/plugins/mega-debrid/tsconfig.json
+new file mode 100644
+index 0000000..c83fe03
+--- /dev/null
++++ b/plugins/mega-debrid/tsconfig.json
+@@ -0,0 +1,5 @@
++{
++  "extends": "../../tsconfig.base.json",
++  "compilerOptions": { "lib": ["ES2022"], "types": [] },
++  "include": ["src"]
++}

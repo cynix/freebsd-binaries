@@ -37,7 +37,7 @@ type GoConfig struct {
 	Flags   []string
 	Ldflags []string
 	Tags    []string
-	Files   []string
+	Files   []goReleaserArchiveFile
 }
 
 func (gp *GoProject) Hydrate(name string) {
@@ -263,15 +263,38 @@ func (c *GoConfig) Hydrate(defaults GoConfig) {
 
 	if len(c.Files) == 0 {
 		if c.Files = slices.Clone(defaults.Files); len(c.Files) == 0 {
-			c.Files = []string{"COPYING*", "LICENSE*"}
+			c.Files = []goReleaserArchiveFile{{Src: "COPYING*"}, {Src: "LICENSE*"}}
 		}
 	}
 }
 
 type goReleaserArchive struct {
-	Formats      []string `yaml:"formats"`
-	NameTemplate string   `yaml:"name_template"`
-	Files        []string `yaml:"files"`
+	Formats      []string                `yaml:"formats"`
+	NameTemplate string                  `yaml:"name_template"`
+	Files        []goReleaserArchiveFile `yaml:"files"`
+}
+
+type goReleaserArchiveFile struct {
+	Src string `yaml:"src"`
+	Dst string `yaml:"dst,omitempty"`
+}
+
+func (f *goReleaserArchiveFile) UnmarshalYAML(b []byte) error {
+	var src string
+	if yaml.Unmarshal(b, &src) == nil {
+		*f = goReleaserArchiveFile{Src: src}
+		return nil
+	}
+
+	type mapping goReleaserArchiveFile
+	if err := yaml.UnmarshalWithOptions(b, (*mapping)(f), yaml.DisallowUnknownField()); err != nil {
+		return err
+	}
+	if f.Src == "" {
+		return fmt.Errorf("archive file requires src")
+	}
+
+	return nil
 }
 
 type goReleaserBuild struct {

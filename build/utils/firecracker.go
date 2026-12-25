@@ -113,7 +113,7 @@ func (fc *Firecracker) Run(cmd *exec.Cmd) error {
 				return
 
 			default:
-				errOut = fmt.Errorf("unexpected message from remote: %q", m.Command)
+				errOut = fmt.Errorf("unexpected message from remote: %v", m.Command)
 				return
 			}
 		}

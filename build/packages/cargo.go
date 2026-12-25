@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path"
+	"strings"
 
 	"github.com/bmatcuk/doublestar/v4"
 	"github.com/bobg/go-generics/v4/slices"
@@ -34,6 +35,7 @@ type CargoPackage struct {
 
 type CargoConfig struct {
 	RustConfig `yaml:",inline"`
+	Before     []string
 	Files      []string
 }
 
@@ -132,6 +134,14 @@ func (cp *CargoProject) BuildContainer(core utils.Core, gh *github.Client, versi
 }
 
 func (cp *CargoPackage) Build(core utils.Core, name, version string, archs []string) error {
+	if len(cp.Before) > 0 {
+		if err := core.Group("Running before hooks", func() error {
+			return utils.Command("sh", "-ec", strings.Join(cp.Before, "\n")).In("src").Via(&utils.Mise{Use: cp.Use}).Run()
+		}); err != nil {
+			return fmt.Errorf("could not run before hooks: %w", err)
+		}
+	}
+
 	for _, arch := range archs {
 		if err := cp.build(core, name, version, arch); err != nil {
 			return err
@@ -286,6 +296,10 @@ func (c *CargoConfig) Hydrate(defaults CargoConfig) {
 
 	if len(c.Features) == 0 {
 		c.Features = slices.Clone(defaults.Features)
+	}
+
+	if len(c.Before) == 0 {
+		c.Before = slices.Clone(defaults.Before)
 	}
 
 	if len(c.Files) == 0 {

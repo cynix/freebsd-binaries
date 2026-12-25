@@ -93,6 +93,16 @@ grafana:
         - src: dist/frontend/**
           dst: public
       container:
+        assets:
+          - release:
+              repo: cynix/freebsd-binaries
+              ref: /grafana-prometheus-datasource-v(?P<version>.+)/
+            glob: "grafana-prometheus-datasource-{version}-freebsd_{arch}.tar.gz"
+            files:
+              - src: dist/
+                dst: /usr/local/share/grafana/public/app/plugins/datasource/prometheus/
+              - src: gpx_grafana-prometheus-datasource
+                dst: /usr/local/share/grafana/public/app/plugins/datasource/prometheus/dist/gpx_grafana-prometheus-datasource_freebsd_{arch}
         files:
           - src: conf/
             dst: /usr/local/share/grafana/
@@ -113,6 +123,19 @@ grafana:
         - npm install -g pnpm@12
         - pnpm install --frozen-lockfile
         - bash scripts/build-frontend.sh
+
+grafana-prometheus-datasource:
+  source: grafana/grafana-prometheus-datasource
+  builder: go
+  packages:
+    grafana-prometheus-datasource:
+      main: ./pkg
+      binaries:
+        - gpx_grafana-prometheus-datasource
+      before:
+        - bash -c 'source "${NVM_DIR:-$HOME/.nvm}/nvm.sh" --no-use && nvm install && npm ci && npm run build'
+      files:
+        - dist/**
 
 groundcontrol:
   source:

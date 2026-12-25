@@ -139,6 +139,28 @@ groundcontrol:
     ref: tag
   builder: cargo
 
+haul:
+  source: firsttris/haul
+  builder: cargo
+  packages:
+    haul:
+      manifest: crates/haul/Cargo.toml
+      features:
+        - rquickjs/bindgen
+      use:
+        bun: "1.5"
+      before:
+        - bun install --frozen-lockfile
+        - bun run build
+      files:
+        - LICENSE
+        - NOTICE
+      container:
+        base: freebsd:dynamic
+        env:
+          HAUL_YTDLP_RELEASE: off
+        user: haul=10000
+
 herdr:
   source: herdrdev/herdr
   builder: cargo

@@ -1,0 +1,569 @@
+diff --git a/vendor/github.com/anacrolix/torrent/client.go b/vendor/github.com/anacrolix/torrent/client.go
+index 2b8d0aaf..7dbf19a6 100644
+--- a/vendor/github.com/anacrolix/torrent/client.go
++++ b/vendor/github.com/anacrolix/torrent/client.go
+@@ -1390,15 +1390,20 @@ func (pc *PeerConn) sendInitialMessages() {
+ 					V:            cl.config.ExtendedHandshakeClientVersion,
+ 					Reqq:         localClientReqq,
+ 					YourIp:       pp.CompactIp(pc.remoteIp()),
+-					Encryption:   cl.config.HeaderObfuscationPolicy.Preferred || !cl.config.HeaderObfuscationPolicy.RequirePreferred,
+-					Port:         cl.incomingPeerPort(),
+ 					MetadataSize: t.metadataSize(),
+ 					// TODO: We can figure these out specific to the socket used.
+ 					Ipv4: pp.CompactIp(cl.config.PublicIp4.To4()),
+ 					Ipv6: cl.config.PublicIp6.To16(),
+ 				}
+ 				msg.M = pc.LocalLtepProtocolMap.toSupportedExtensionDict()
+-				return bencode.MustMarshal(msg)
++				if pc.outgoing {
++					msg.Port = cl.incomingPeerPort()
++				}
++
++				return bencode.MustMarshal(struct {
++					pp.ExtendedHandshakeMessage
++					CompleteAgo int `bencode:"complete_ago"`
++				}{ExtendedHandshakeMessage: msg, CompleteAgo: -1})
+ 			}(),
+ 		})
+ 	}
+diff --git a/vendor/github.com/anacrolix/torrent/config.go b/vendor/github.com/anacrolix/torrent/config.go
+index e1cb6905..30fff142 100644
+--- a/vendor/github.com/anacrolix/torrent/config.go
++++ b/vendor/github.com/anacrolix/torrent/config.go
+@@ -262,9 +262,7 @@ type ClientConfig struct {
+ 	// Don't add connections that have the same peer ID as an existing
+ 	// connection for a given Torrent.
+ 	DropDuplicatePeerIds bool
+-	// Drop peers that are complete if we are also complete and have no use for the peer. This is a
+-	// bit of a special case, since a peer could also be useless if they're just not interested, or
+-	// we don't intend to obtain all of a torrent's data.
++	// Drop complete or upload-only peers that are no longer useful once we have all pieces.
+ 	DropMutuallyCompletePeers bool
+ 	// Whether to use the Client's own listen sockets (the "default dialers") to make outgoing
+ 	// connections to regular peers. This is enabled by default. Setting it to false disables
+diff --git a/vendor/github.com/anacrolix/torrent/internal/peer-wire/state.go b/vendor/github.com/anacrolix/torrent/internal/peer-wire/state.go
+index 60cf3fa3..f0dea262 100644
+--- a/vendor/github.com/anacrolix/torrent/internal/peer-wire/state.go
++++ b/vendor/github.com/anacrolix/torrent/internal/peer-wire/state.go
+@@ -34,6 +34,8 @@ type State struct {
+ 	peerChoking bool
+ 	// The peer is interested in us.
+ 	peerInterested bool
++	// The peer has announced that it is only uploading.
++	peerUploadOnly bool
+ 
+ 	// Pieces the peer has allowed us to request while choked (BEP 6 AllowedFast).
+ 	peerAllowedFast typedRoaring.Bitmap[int]
+@@ -45,6 +47,8 @@ type State struct {
+ 	// The peer has everything. This can occur due to a special message, when we may not even
+ 	// know the number of pieces in the torrent yet.
+ 	peerSentHaveAll bool
++	// Retractions to apply when the size of a HaveAll bitfield becomes known.
++	pendingDontHaves typedRoaring.Bitmap[int]
+ 	// The highest possible number of pieces the torrent could have based on communication with
+ 	// the peer. Generally only useful until we have the torrent info.
+ 	peerMinPieces int
+@@ -176,6 +180,14 @@ func (s *State) RecvInterested(interested bool) {
+ 	s.peerInterested = interested
+ }
+ 
++func (s *State) PeerUploadOnly() bool {
++	return s.peerUploadOnly
++}
++
++func (s *State) RecvUploadOnly(uploadOnly bool) {
++	s.peerUploadOnly = uploadOnly
++}
++
+ // PeerAllowedFast returns the pieces the peer allows us to request while choked. Don't modify it.
+ func (s *State) PeerAllowedFast() *typedRoaring.Bitmap[int] {
+ 	return &s.peerAllowedFast
+@@ -265,6 +277,9 @@ func (s *State) raisePeerMinPieces(newMin int) {
+ // PeerHasAllPieces returns whether the peer has every piece. known is false if that can't be
+ // determined without the number of pieces.
+ func (s *State) PeerHasAllPieces(numPieces g.Option[int]) (all, known bool) {
++	if !s.pendingDontHaves.IsEmpty() {
++		return false, false
++	}
+ 	if s.peerSentHaveAll {
+ 		return true, true
+ 	}
+@@ -276,12 +291,30 @@ func (s *State) PeerHasAllPieces(numPieces g.Option[int]) (all, known bool) {
+ 
+ // PeerHasPiece returns whether the peer has claimed the piece.
+ func (s *State) PeerHasPiece(piece int, numPieces g.Option[int]) bool {
++	if s.peerSentHaveAll {
++		return !s.pendingDontHaves.Contains(piece)
++	}
+ 	if all, known := s.PeerHasAllPieces(numPieces); all && known {
+ 		return true
+ 	}
+ 	return s.peerPieces.Contains(piece)
+ }
+ 
++// PeerPiecesSnapshot returns a copy of the peer's advertised pieces. With HaveAll and no
++// metadata it includes every possible piece, except any retractions we have received.
++func (s *State) PeerPiecesSnapshot(numPieces g.Option[int]) *roaring.Bitmap {
++	ret := s.peerPieces.Bitmap.Clone()
++	if s.peerSentHaveAll {
++		end := uint64(roaring.MaxRange)
++		if numPieces.Ok {
++			end = uint64(numPieces.Value)
++		}
++		ret.AddRange(0, end)
++		ret.AndNot(&s.pendingDontHaves.Bitmap)
++	}
++	return ret
++}
++
+ // RemotePieceCount returns how many pieces we think the peer has.
+ func (s *State) RemotePieceCount(numPieces g.Option[int]) int {
+ 	if all, _ := s.PeerHasAllPieces(numPieces); all {
+@@ -298,12 +331,22 @@ func (s *State) BestPeerNumPieces(numPieces g.Option[int]) int {
+ 	return s.peerMinPieces
+ }
+ 
+-// GotInfo records that we learned the torrent's piece count from its info. Pieces claimed or
+-// allowed fast by the peer past the end are dropped. They were never counted towards
+-// availability, since that needs the info.
++// GotInfo applies the known piece count to earlier messages.
+ func (s *State) GotInfo(numPieces int) {
+ 	s.peerPieces.RemoveRange(uint64(numPieces), roaring.MaxRange)
+ 	s.peerAllowedFast.RemoveRange(uint64(numPieces), roaring.MaxRange)
++	s.pendingDontHaves.RemoveRange(uint64(numPieces), roaring.MaxRange)
++
++	if !s.pendingDontHaves.IsEmpty() {
++		s.expandHaveAll(numPieces)
++	}
++}
++
++func (s *State) expandHaveAll(numPieces int) {
++	s.peerPieces.AddRange(0, uint64(numPieces))
++	s.peerPieces.Bitmap.AndNot(&s.pendingDontHaves.Bitmap)
++	s.pendingDontHaves.Clear()
++	s.peerSentHaveAll = false
+ }
+ 
+ // Bitfield, HaveAll and HaveNone are accepted at any time and any number of times, and each
+@@ -313,9 +356,8 @@ func (s *State) GotInfo(numPieces int) {
+ // Transmission, BiglyBT and WebTorrent all accept late and repeated ones the same way. Have is
+ // accepted before any of them, as if the peer had sent HaveNone.
+ 
+-// PiecesChange describes how the pieces a peer claims changed after a Bitfield, HaveAll or
+-// HaveNone message. While the peer has all pieces they aren't tracked individually, so moving
+-// in or out of that state is reported separately from Gained and Lost.
++// PiecesChange describes how the peer's piece claims changed. Transitions into or out of HaveAll
++// are reported separately from Gained and Lost.
+ type PiecesChange struct {
+ 	// The peer had all pieces before the message.
+ 	WasAll bool
+@@ -332,6 +374,9 @@ func (s *State) RecvHave(piece int, numPieces g.Option[int]) (added bool, err er
+ 	if piece < 0 || numPieces.Ok && piece >= numPieces.Value {
+ 		return false, errors.New("invalid piece")
+ 	}
++	if s.peerSentHaveAll {
++		return s.pendingDontHaves.CheckedRemove(piece), nil
++	}
+ 	if s.PeerHasPiece(piece, numPieces) {
+ 		return false, nil
+ 	}
+@@ -340,6 +385,31 @@ func (s *State) RecvHave(piece int, numPieces g.Option[int]) (added bool, err er
+ 	return true, nil
+ }
+ 
++// RecvDontHave retracts a piece and reports whether the claim changed.
++func (s *State) RecvDontHave(piece int, numPieces g.Option[int]) (change PiecesChange, removed bool, err error) {
++	if piece < 0 || numPieces.Ok && piece >= numPieces.Value || !s.PeerHasPiece(piece, numPieces) {
++		return change, false, nil
++	}
++	if !s.peerSentHaveAll {
++		s.peerPieces.Remove(piece)
++		change.Lost.AddInt(piece)
++		return change, true, nil
++	}
++
++	// Don't accumulate too many retractions before we know the piece count.
++	if !numPieces.Ok && s.pendingDontHaves.GetCardinality() >= 256 {
++		return change, false, errors.New("too many piece retractions before metadata")
++	}
++
++	s.pendingDontHaves.Add(piece)
++	if numPieces.Ok {
++		s.expandHaveAll(numPieces.Value)
++		change.WasAll = true
++		change.Gained = *s.peerPieces.Bitmap.Clone()
++	}
++	return change, true, nil
++}
++
+ // RecvBitfield handles a Bitfield message. bf is the decoded bitfield, which is a whole number of
+ // bytes long. Bits past the end of a torrent with known size are ignored.
+ func (s *State) RecvBitfield(bf []bool, numPieces g.Option[int]) (change PiecesChange, err error) {
+@@ -366,6 +436,7 @@ func (s *State) RecvBitfield(bf []bool, numPieces g.Option[int]) (change PiecesC
+ 	}
+ 	change.WasAll = s.peerSentHaveAll
+ 	s.peerSentHaveAll = false
++	s.pendingDontHaves.Clear()
+ 	change.Gained = *roaring.AndNot(&bm, &s.peerPieces.Bitmap)
+ 	change.Lost = *roaring.AndNot(&s.peerPieces.Bitmap, &bm)
+ 	s.peerPieces.Bitmap = bm
+@@ -382,6 +453,7 @@ func (s *State) recvHaveAll() (change PiecesChange) {
+ 	change.NowAll = true
+ 	change.Lost = s.peerPieces.Bitmap
+ 	s.peerPieces = typedRoaring.Bitmap[int]{}
++	s.pendingDontHaves.Clear()
+ 	s.peerSentHaveAll = true
+ 	return
+ }
+@@ -391,6 +463,7 @@ func (s *State) RecvHaveNone() (change PiecesChange) {
+ 	change.WasAll = s.peerSentHaveAll
+ 	change.Lost = s.peerPieces.Bitmap
+ 	s.peerPieces = typedRoaring.Bitmap[int]{}
++	s.pendingDontHaves.Clear()
+ 	s.peerSentHaveAll = false
+ 	return
+ }
+diff --git a/vendor/github.com/anacrolix/torrent/ltep.go b/vendor/github.com/anacrolix/torrent/ltep.go
+index cde03784..e4a888b3 100644
+--- a/vendor/github.com/anacrolix/torrent/ltep.go
++++ b/vendor/github.com/anacrolix/torrent/ltep.go
+@@ -23,6 +23,9 @@ type LocalLtepProtocolMap struct {
+ func (me *LocalLtepProtocolMap) toSupportedExtensionDict() (m map[pp.ExtensionName]pp.ExtensionNumber) {
+ 	g.MakeMapWithCap(&m, len(me.Index))
+ 	for i, name := range me.Index {
++		if name == "" {
++			continue
++		}
+ 		old := g.MapInsert(m, name, pp.ExtensionNumber(i+1))
+ 		if old.Ok {
+ 			panic(fmt.Sprintf("extension %q already defined with id %v", name, old.Value))
+@@ -41,7 +44,7 @@ func (me *LocalLtepProtocolMap) LookupId(id pp.ExtensionNumber) (name pp.Extensi
+ 		return
+ 	}
+ 	protocolIndex := int(id - 1)
+-	if protocolIndex >= len(me.Index) {
++	if protocolIndex >= len(me.Index) || me.Index[protocolIndex] == "" {
+ 		err = fmt.Errorf("unexpected extended message ID: %v", id)
+ 		return
+ 	}
+diff --git a/vendor/github.com/anacrolix/torrent/peer.go b/vendor/github.com/anacrolix/torrent/peer.go
+index 7c8b9475..d1f41bd2 100644
+--- a/vendor/github.com/anacrolix/torrent/peer.go
++++ b/vendor/github.com/anacrolix/torrent/peer.go
+@@ -7,7 +7,6 @@ import (
+ 	"strings"
+ 	"time"
+ 
+-	"github.com/RoaringBitmap/roaring/v2"
+ 	"github.com/anacrolix/log"
+ 	"github.com/anacrolix/multiless"
+ 
+@@ -111,10 +110,10 @@ func (p *PeerConn) DownloadRate() float64 {
+ // Peer definitely has a piece, for purposes of requesting. So it's not sufficient that we think
+ // they do (known=true).
+ func (p *PeerConn) peerHasPiece(piece pieceIndex) bool {
+-	if all, known := p.peerHasAllPieces(); all && known {
+-		return true
++	if p.wireState == nil {
++		return false
+ 	}
+-	return p.peerPieces().ContainsInt(piece)
++	return p.wireState.PeerHasPiece(piece, p.t.numPiecesOption())
+ }
+ 
+ // 64KiB, but temporarily less to work around an issue with WebRTC. TODO: Update when
+@@ -378,20 +377,6 @@ func (l connectionTrust) Cmp(r connectionTrust) int {
+ 	return multiless.New().Bool(l.Implicit, r.Implicit).Then(cmp.Compare(l.NetGoodPiecesDirted, r.NetGoodPiecesDirted)).OrderingInt()
+ }
+ 
+-// Returns a new Bitmap that includes bits for all pieces the peer could have based on their claims.
+-func (cn *PeerConn) newPeerPieces() *roaring.Bitmap {
+-	// TODO: Can we use copy on write?
+-	ret := cn.peerPieces().Clone()
+-	if all, _ := cn.peerHasAllPieces(); all {
+-		if cn.t.haveInfo() {
+-			ret.AddRange(0, uint64(cn.t.numPieces()))
+-		} else {
+-			ret.AddRange(0, roaring.MaxRange)
+-		}
+-	}
+-	return ret
+-}
+-
+ type peerLocalPublicAddr = IpPort
+ 
+ func (p *PeerConn) decPeakRequests() {
+diff --git a/vendor/github.com/anacrolix/torrent/peer_protocol/extended.go b/vendor/github.com/anacrolix/torrent/peer_protocol/extended.go
+index 019590e4..cf8a6803 100644
+--- a/vendor/github.com/anacrolix/torrent/peer_protocol/extended.go
++++ b/vendor/github.com/anacrolix/torrent/peer_protocol/extended.go
+@@ -12,7 +12,7 @@ type (
+ 		Reqq int                               `bencode:"reqq,omitempty"`
+ 		// The only mention of this I can find is in https://www.bittorrent.org/beps/bep_0011.html
+ 		// for bit 0x01.
+-		Encryption bool `bencode:"e"`
++		Encryption bool `bencode:"e,omitempty"`
+ 		// BEP 9
+ 		MetadataSize int `bencode:"metadata_size,omitempty"`
+ 		// The local client port. It would be redundant for the receiving side of
+@@ -21,6 +21,8 @@ type (
+ 		YourIp CompactIp `bencode:"yourip,omitempty"`
+ 		Ipv4   CompactIp `bencode:"ipv4,omitempty"`
+ 		Ipv6   net.IP    `bencode:"ipv6,omitempty"`
++
++		UploadOnly *bool `bencode:"upload_only,omitempty"`
+ 	}
+ 
+ 	ExtensionName   string
+@@ -31,6 +33,12 @@ const (
+ 	// http://www.bittorrent.org/beps/bep_0011.html
+ 	ExtensionNamePex ExtensionName = "ut_pex"
+ 
++	// https://www.bittorrent.org/beps/bep_0021.html
++	ExtensionNameUploadOnly ExtensionName = "upload_only"
++
++	// https://www.bittorrent.org/beps/bep_0054.html
++	ExtensionNameDontHave ExtensionName = "lt_donthave"
++
+ 	ExtensionDeleteNumber ExtensionNumber = 0
+ )
+ 
+diff --git a/vendor/github.com/anacrolix/torrent/peerconn.go b/vendor/github.com/anacrolix/torrent/peerconn.go
+index e0cac5f9..6c561fed 100644
+--- a/vendor/github.com/anacrolix/torrent/peerconn.go
++++ b/vendor/github.com/anacrolix/torrent/peerconn.go
+@@ -270,29 +270,17 @@ func (cn *PeerConn) peerHasAllPieces() (all, known bool) {
+ 	if cn.wireState == nil {
+ 		return false, false
+ 	}
+-	// The Torrent isn't known until the handshake names it.
+-	var numPieces g.Option[pieceIndex]
+-	if cn.t != nil {
+-		numPieces = cn.t.numPiecesOption()
+-	}
+-	return cn.wireState.PeerHasAllPieces(numPieces)
++	return cn.wireState.PeerHasAllPieces(cn.t.numPiecesOption())
+ }
+ 
+-func (cn *PeerConn) onGotInfo(info *metainfo.Info) {
+-	cn.setNumPieces(info.NumPieces())
++func (cn *PeerConn) onGotInfo() {
++	cn.peerPiecesChanged()
+ 	// PEX may have been enabled before we knew the torrent was private (BEP 27).
+ 	if cn.t.isPrivate() && cn.pex.IsEnabled() {
+ 		cn.pex.disable()
+ 	}
+ }
+ 
+-// Correct the PeerPieces slice length. Return false if the existing slice is invalid, such as by
+-// receiving badly sized BITFIELD, or invalid HAVE messages.
+-func (cn *PeerConn) setNumPieces(num pieceIndex) {
+-	cn.wireState.GotInfo(num)
+-	cn.peerPiecesChanged()
+-}
+-
+ func (cn *PeerConn) peerPieces() *roaring.Bitmap {
+ 	if cn.wireState == nil {
+ 		return &roaring.Bitmap{}
+@@ -583,6 +571,39 @@ func (cn *PeerConn) peerSentHave(piece pieceIndex) error {
+ 	return nil
+ }
+ 
++func (cn *PeerConn) peerSentDontHave(piece pieceIndex) error {
++	t := cn.t
++	numPieces := t.numPiecesOption()
++	change, removed, err := cn.wireState.RecvDontHave(piece, numPieces)
++	if err != nil || !removed || !numPieces.Ok {
++		return err
++	}
++
++	const reason updateRequestReason = "lt_donthave"
++	cn.applyPiecesChange(&change, reason)
++	if change.WasAll {
++		t.updatePieceRequestOrderPiece(piece)
++	}
++	cn.onNeedUpdateRequests(reason)
++
++	start := t.pieceRequestIndexBegin(piece)
++	end := start + t.pieceNumChunks(piece)
++	cancelled := false
++
++	for r := start; r < end; r++ {
++		if t.requestingPeer(r) == cn {
++			cn.cancel(r)
++			cancelled = true
++		}
++	}
++
++	if cancelled {
++		t.updateRequestsOfConnsLowOnRequests(reason)
++	}
++
++	return nil
++}
++
+ func (cn *PeerConn) peerSentBitfield(bf []bool) error {
+ 	change, err := cn.wireState.RecvBitfield(bf, cn.t.numPiecesOption())
+ 	if err != nil {
+@@ -1441,6 +1462,13 @@ func (c *PeerConn) onReadExtendedMsg(id pp.ExtensionNumber, payload []byte) (err
+ 			// This checks the extension is supported internally.
+ 			c.pex.Init(c)
+ 		}
++
++		if d.UploadOnly != nil {
++			c.wireState.RecvUploadOnly(*d.UploadOnly)
++		}
++		if c.wireState.PeerUploadOnly() {
++			t.maybeDropRedundantPeer(c)
++		}
+ 		return nil
+ 	}
+ 	extensionName, builtin, err := c.LocalLtepProtocolMap.LookupId(id)
+@@ -1452,6 +1480,12 @@ func (c *PeerConn) onReadExtendedMsg(id pp.ExtensionNumber, payload []byte) (err
+ 		return nil
+ 	}
+ 	switch extensionName {
++	case pp.ExtensionNameDontHave:
++		if len(payload) != 4 {
++			return fmt.Errorf("invalid lt_donthave payload length: %d", len(payload))
++		}
++		return c.peerSentDontHave(pieceIndex(int32(binary.BigEndian.Uint32(payload))))
++
+ 	case pp.ExtensionNameMetadata:
+ 		err := cl.gotMetadataExtensionMsg(payload, t, c)
+ 		if err != nil {
+@@ -1483,6 +1517,19 @@ func (c *PeerConn) onReadExtendedMsg(id pp.ExtensionNumber, payload []byte) (err
+ 		}
+ 		err = c.t.handleReceivedUtHolepunchMsg(msg, c)
+ 		return
++
++	case pp.ExtensionNameUploadOnly:
++		if len(payload) != 1 {
++			return fmt.Errorf("invalid upload_only payload length: %d", len(payload))
++		}
++
++		uploadOnly := payload[0] != 0
++		c.wireState.RecvUploadOnly(uploadOnly)
++		if uploadOnly {
++			t.maybeDropRedundantPeer(c)
++		}
++		return nil
++
+ 	default:
+ 		panic(fmt.Sprintf("unhandled builtin extension protocol %q", extensionName))
+ 	}
+@@ -1688,7 +1735,10 @@ func (pc *PeerConn) String() string {
+ func (pc *PeerConn) PeerPieces() *roaring.Bitmap {
+ 	pc.locker().RLock()
+ 	defer pc.locker().RUnlock()
+-	return pc.newPeerPieces()
++	if pc.wireState == nil {
++		return roaring.New()
++	}
++	return pc.wireState.PeerPiecesSnapshot(pc.t.numPiecesOption())
+ }
+ 
+ func (pc *PeerConn) remoteDialAddrPort() (netip.AddrPort, error) {
+@@ -1702,7 +1752,7 @@ func (pc *PeerConn) bitExtensionEnabled(bit pp.ExtensionBit) bool {
+ 
+ func (cn *PeerConn) peerPiecesChanged() {
+ 	cn.t.superSeedUpdate()
+-	cn.t.maybeDropMutuallyCompletePeer(cn)
++	cn.t.maybeDropRedundantPeer(cn)
+ }
+ 
+ // Returns whether the connection could be useful to us. We're seeding and
+@@ -1715,7 +1765,7 @@ func (c *PeerConn) useful() bool {
+ 	if !t.haveInfo() {
+ 		return c.supportsExtension("ut_metadata")
+ 	}
+-	if t.seeding() && c.wireState.PeerInterested() {
++	if t.seeding() && c.wireState.PeerInterested() && !c.wireState.PeerUploadOnly() {
+ 		return true
+ 	}
+ 	if c.peerHasWantedPieces() {
+@@ -1729,6 +1779,7 @@ func makeBuiltinLtepProtocols(pex bool) LocalLtepProtocolMap {
+ 	if pex {
+ 		ps = append(ps, pp.ExtensionNamePex)
+ 	}
++	ps = append(ps, pp.ExtensionNameUploadOnly, pp.ExtensionNameDontHave)
+ 	return LocalLtepProtocolMap{
+ 		Index:      ps,
+ 		NumBuiltin: len(ps),
+diff --git a/vendor/github.com/anacrolix/torrent/torrent.go b/vendor/github.com/anacrolix/torrent/torrent.go
+index 6ab3d033..89162a68 100644
+--- a/vendor/github.com/anacrolix/torrent/torrent.go
++++ b/vendor/github.com/anacrolix/torrent/torrent.go
+@@ -616,6 +616,13 @@ func (t *Torrent) pieceRequestOrderKey(i int) request_strategy.PieceRequestOrder
+ func (t *Torrent) onSetInfo() {
+ 	t.pieceRequestOrder = rand.Perm(t.numPieces())
+ 	t.requestPieceStates.Reset()
++	for c := range t.conns {
++		c.wireState.GotInfo(t.numPieces())
++		if !c.wireState.PeerSentHaveAll() {
++			t.deleteConnWithAllPieces(c)
++		}
++	}
++
+ 	for i := range t.pieces {
+ 		p := &t.pieces[i]
+ 		// Need to add relativeAvailability before updating piece completion, as that may result in
+@@ -633,7 +640,7 @@ func (t *Torrent) onSetInfo() {
+ 	close(t.gotMetainfoC)
+ 	t.updateWantPeersEvent()
+ 	for c := range t.conns {
+-		c.onGotInfo(t.info)
++		c.onGotInfo()
+ 	}
+ 	for _, ws := range t.webSeeds {
+ 		ws.onGotInfo(t.info)
+@@ -1150,7 +1157,7 @@ func (t *Torrent) haveInfo() bool {
+ 
+ // The number of pieces, if the info is known.
+ func (t *Torrent) numPiecesOption() g.Option[pieceIndex] {
+-	if !t.haveInfo() {
++	if t == nil || !t.haveInfo() {
+ 		return g.None[pieceIndex]()
+ 	}
+ 	return g.Some(t.numPieces())
+@@ -1576,7 +1583,7 @@ func (t *Torrent) havePiece(index pieceIndex) bool {
+ 	return t.haveInfo() && t.pieceComplete(index)
+ }
+ 
+-func (t *Torrent) maybeDropMutuallyCompletePeer(
++func (t *Torrent) maybeDropRedundantPeer(
+ 	// I'm not sure about taking peer here, not all peer implementations actually drop. Maybe that's
+ 	// okay?
+ 	p *PeerConn,
+@@ -1584,16 +1591,19 @@ func (t *Torrent) maybeDropMutuallyCompletePeer(
+ 	if !t.cl.config.DropMutuallyCompletePeers {
+ 		return
+ 	}
+-	if !t.haveAllPieces() {
++	if !t.haveAllPieces() || p.wireState == nil {
+ 		return
+ 	}
+ 	if all, known := p.peerHasAllPieces(); !known || !all {
+-		return
++		// Keep peers that might still need metadata.
++		if !p.wireState.PeerUploadOnly() || p.wireState.PeerMetadataSize() == 0 && p.peerPieces().IsEmpty() {
++			return
++		}
+ 	}
+ 	if p.useful() {
+ 		return
+ 	}
+-	p.logger.Levelf(log.Debug, "is mutually complete; dropping")
++	p.logger.Levelf(log.Debug, "redundant while seeding; dropping")
+ 	p.drop()
+ }
+ 
+@@ -3037,7 +3047,7 @@ func (t *Torrent) onPieceCompleted(piece pieceIndex) {
+ 		if !conn.superSeeding {
+ 			conn.have(piece)
+ 		}
+-		t.maybeDropMutuallyCompletePeer(conn)
++		t.maybeDropRedundantPeer(conn)
+ 	}
+ }
+ 

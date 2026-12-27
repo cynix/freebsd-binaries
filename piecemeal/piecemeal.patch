@@ -1,0 +1,382 @@
+diff --git a/internal/engine/engine.go b/internal/engine/engine.go
+index 5afbcf9..70f69ab 100644
+--- a/internal/engine/engine.go
++++ b/internal/engine/engine.go
+@@ -9,13 +9,17 @@ package engine
+ 
+ import (
+ 	"context"
++	"crypto/rand"
+ 	"errors"
+ 	"fmt"
++	"hash/maphash"
+ 	"log/slog"
+ 	"math"
+ 	"net"
++	"net/http"
+ 	"os"
+ 	"path/filepath"
++	"slices"
+ 	"strings"
+ 	"sync"
+ 	"sync/atomic"
+@@ -27,6 +31,8 @@ import (
+ 	"github.com/anacrolix/torrent/dialer"
+ 	"github.com/anacrolix/torrent/metainfo"
+ 	"github.com/anacrolix/torrent/mse"
++	pp "github.com/anacrolix/torrent/peer_protocol"
++	utHolepunch "github.com/anacrolix/torrent/peer_protocol/ut-holepunch"
+ 	"github.com/anacrolix/torrent/storage"
+ 	"golang.org/x/time/rate"
+ 
+@@ -379,6 +385,20 @@ func limitOf(l *rate.Limiter) int64 {
+ 
+ func (e *Engine) clientConfig(port int, s settings.Settings) *torrent.ClientConfig {
+ 	tc := torrent.NewDefaultClientConfig()
++
++	const peerIDPrefix = "-qB5300-"
++	const clientVersion = "qBittorrent/5.3.0"
++	tc.PeerID = peerIDPrefix + rand.Text()[:20-len(peerIDPrefix)]
++	tc.HTTPUserAgent = clientVersion
++	tc.ExtendedHandshakeClientVersion = clientVersion
++	tc.Bep20 = peerIDPrefix
++	tc.Callbacks.PeerConnAdded = append(tc.Callbacks.PeerConnAdded, configurePeerExtensions)
++
++	trackerKeySeed := maphash.MakeSeed()
++	tc.HttpRequestDirector = func(r *http.Request) error {
++		return reorderTrackerQuery(r, trackerKeySeed)
++	}
++
+ 	tc.DataDir = e.cfg.DataDir
+ 	tc.DefaultStorage = e.storage
+ 	tc.ListenPort = port
+@@ -415,7 +435,7 @@ func (e *Engine) clientConfig(port int, s settings.Settings) *torrent.ClientConf
+ 		tc.HeaderObfuscationPolicy = torrent.HeaderObfuscationPolicy{Preferred: true}
+ 	}
+ 	tc.IPBlocklist = &e.filter
+-	tc.Slogger = e.log.With("component", "anacrolix")
++	tc.Slogger = slog.New(trackerLogHandler{e.log.With("component", "anacrolix").Handler()})
+ 	if e.cfg.ClientConfig != nil {
+ 		e.cfg.ClientConfig(tc)
+ 	}
+@@ -430,6 +450,126 @@ func (e *Engine) clientConfig(port int, s settings.Settings) *torrent.ClientConf
+ 	return tc
+ }
+ 
++func reorderTrackerQuery(r *http.Request, trackerKeySeed maphash.Seed) error {
++	raw := r.URL.RawQuery
++	// Anacrolix appends its generated fields alphabetically after the tracker URL's query.
++	start := strings.LastIndex(raw, "compact=1&downloaded=")
++	if start < 0 {
++		return errors.New("missing generated HTTP tracker announce fields")
++	}
++
++	fields := strings.Split(raw[start:], "&")
++
++	var infoHash string
++	keyIndex := -1
++	for i, field := range fields {
++		switch name, value, _ := strings.Cut(field, "="); name {
++		case "info_hash":
++			infoHash = value
++		case "key":
++			keyIndex = i
++		}
++	}
++	if infoHash == "" || keyIndex < 0 {
++		return errors.New("missing generated HTTP tracker info_hash or key")
++	}
++	fields[keyIndex] = fmt.Sprintf("key=%08X", uint32(maphash.String(trackerKeySeed, infoHash)))
++
++	numWant := "200"
++	if slices.Contains(fields, "event=stopped") {
++		numWant = "0"
++	}
++
++	fields = append(fields, "corrupt=0", "numwant="+numWant, "no_peer_id=1")
++
++	order := []string{
++		"info_hash", "peer_id", "port", "uploaded", "downloaded", "left", "corrupt", "key",
++		"event", "numwant", "compact", "no_peer_id", "supportcrypto", "ip", "ipv4", "ipv6",
++	}
++	position := func(field string) int {
++		key, _, _ := strings.Cut(field, "=")
++		if i := slices.Index(order, key); i >= 0 {
++			return i
++		}
++		return len(order)
++	}
++
++	slices.SortStableFunc(fields, func(a, b string) int {
++		return position(a) - position(b)
++	})
++
++	r.URL.RawQuery = raw[:start] + strings.Join(fields, "&")
++	return nil
++}
++
++func configurePeerExtensions(peer *torrent.PeerConn) {
++	info := peer.Torrent().Info()
++	private := info != nil && info.Private != nil && *info.Private
++	pex := slices.Contains(peer.LocalLtepProtocolMap.Index, pp.ExtensionNamePex) && !private
++
++	const uploadOnly pp.ExtensionName = "upload_only"
++	const dontHave pp.ExtensionName = "lt_donthave"
++
++	builtin := peer.LocalLtepProtocolMap.Index[:peer.LocalLtepProtocolMap.NumBuiltin]
++	var protocols []pp.ExtensionName
++
++	if slices.Contains(builtin, uploadOnly) && slices.Contains(builtin, dontHave) {
++		protocols = []pp.ExtensionName{
++			2 - 1: pp.ExtensionNameMetadata,
++			3 - 1: uploadOnly,
++			4 - 1: utHolepunch.ExtensionName,
++			7 - 1: dontHave,
++		}
++		if pex {
++			protocols[0] = pp.ExtensionNamePex
++		}
++	} else {
++		protocols = []pp.ExtensionName{utHolepunch.ExtensionName, pp.ExtensionNameMetadata}
++		if pex {
++			protocols[0] = pp.ExtensionNamePex
++			protocols = append(protocols, utHolepunch.ExtensionName)
++		}
++	}
++
++	peer.LocalLtepProtocolMap = &torrent.LocalLtepProtocolMap{
++		Index:      protocols,
++		NumBuiltin: len(protocols),
++	}
++}
++
++// Anacrolix logs tracker announce results at DEBUG even when the request fails.
++type trackerLogHandler struct{ slog.Handler }
++
++func (h trackerLogHandler) Enabled(ctx context.Context, level slog.Level) bool {
++	return h.Handler.Enabled(ctx, level) || level == slog.LevelDebug && h.Handler.Enabled(ctx, slog.LevelInfo)
++}
++
++func (h trackerLogHandler) Handle(ctx context.Context, record slog.Record) error {
++	if record.Level == slog.LevelDebug && record.Message == "announced" {
++		record.Attrs(func(attr slog.Attr) bool {
++			if attr.Key == "err" && attr.Value.Any() != nil {
++				record.Level = slog.LevelInfo
++				return false
++			}
++			return true
++		})
++	}
++
++	if !h.Handler.Enabled(ctx, record.Level) {
++		return nil
++	}
++
++	return h.Handler.Handle(ctx, record)
++}
++
++func (h trackerLogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
++	return trackerLogHandler{h.Handler.WithAttrs(attrs)}
++}
++
++func (h trackerLogHandler) WithGroup(name string) slog.Handler {
++	return trackerLogHandler{h.Handler.WithGroup(name)}
++}
++
+ // bindClient keeps every socket the client opens on the interface: uTP
+ // and the DHT on a bound socket, trackers and web seeds through bound
+ // dialers, and peers through the dialers startClient adds. WebRTC peers
+diff --git a/internal/engine/engine_test.go b/internal/engine/engine_test.go
+index 6d72ec3..d17197f 100644
+--- a/internal/engine/engine_test.go
++++ b/internal/engine/engine_test.go
+@@ -10,6 +10,7 @@ import (
+ 	"net/url"
+ 	"os"
+ 	"path/filepath"
++	"slices"
+ 	"sync"
+ 	"testing"
+ 	"time"
+@@ -18,6 +19,7 @@ import (
+ 
+ 	"github.com/anacrolix/torrent"
+ 	"github.com/anacrolix/torrent/metainfo"
++	pp "github.com/anacrolix/torrent/peer_protocol"
+ 	"github.com/anacrolix/torrent/storage"
+ 
+ 	"github.com/sebdanielsson/piecemeal/internal/engine/enginetest"
+@@ -247,7 +249,33 @@ func TestDownloadStopStartRestartRemove(t *testing.T) {
+ 
+ func TestMagnetFetchesMetadata(t *testing.T) {
+ 	ctx := context.Background()
+-	s := newSeeder(t, map[string]int{"single.bin": 200 << 10})
++	seed, err := enginetest.StartSeeder(t.TempDir(), "payload", map[string]int{"single.bin": 200 << 10}, func(tc *torrent.ClientConfig) {
++		tc.Callbacks.ReadExtendedHandshake = func(peer *torrent.PeerConn, msg *pp.ExtendedHandshakeMessage) {
++			if msg.V != "qBittorrent/5.3.0" {
++				t.Errorf("peer extension handshake version = %q", msg.V)
++			}
++
++			want := map[pp.ExtensionName]pp.ExtensionNumber{
++				pp.ExtensionNamePex:      1,
++				pp.ExtensionNameMetadata: 2,
++				"ut_holepunch":           3,
++			}
++			if slices.Contains(peer.LocalLtepProtocolMap.Index, "upload_only") && slices.Contains(peer.LocalLtepProtocolMap.Index, "lt_donthave") {
++				want["upload_only"] = 3
++				want["ut_holepunch"] = 4
++				want["lt_donthave"] = 7
++			}
++			if !maps.Equal(msg.M, want) {
++				t.Errorf("peer extensions = %v, want %v", msg.M, want)
++			}
++		}
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { seed.Client.Close() })
++
++	s := &seeder{seed}
+ 	h := newHarness(t)
+ 
+ 	magnet := fmt.Sprintf("magnet:?xt=urn:btih:%s&dn=%s&x.pe=%s", s.Hash, "single", url.QueryEscape(s.Addr))
+diff --git a/internal/engine/proxy_test.go b/internal/engine/proxy_test.go
+index 7592edc..72808c0 100644
+--- a/internal/engine/proxy_test.go
++++ b/internal/engine/proxy_test.go
+@@ -12,6 +12,7 @@ import (
+ 	"net/url"
+ 	"slices"
+ 	"strconv"
++	"strings"
+ 	"testing"
+ 	"time"
+ 
+@@ -110,14 +111,55 @@ func TestProxyFailsClosed(t *testing.T) {
+ // with peers connected directly.
+ func TestProxyHTTPTracker(t *testing.T) {
+ 	s := newSeeder(t, map[string]int{"x.bin": 64 << 10})
+-	tracker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++	const trackerQuery = "passkey=a%2bb"
++	stopped := make(chan struct{}, 1)
++	tracker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		q := r.URL.Query()
++		suffix, hasPrefix := strings.CutPrefix(q.Get("peer_id"), "-qB5300-")
++		if !hasPrefix || len(suffix) != 12 || strings.Trim(suffix, "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567") != "" {
++			t.Errorf("unexpected tracker peer ID %q", q.Get("peer_id"))
++		}
++
++		key := q.Get("key")
++		if _, err := strconv.ParseUint(key, 16, 32); err != nil || len(key) != 8 || key != strings.ToUpper(key) {
++			t.Errorf("tracker key %q is not eight uppercase hexadecimal digits", key)
++		}
++
++		numWant := "200"
++		isStopped := q.Get("event") == "stopped"
++		if isStopped {
++			numWant = "0"
++		}
++
++		announce, ok := strings.CutPrefix(r.URL.RawQuery, trackerQuery+"&")
++		if !ok || q.Get("corrupt") != "0" || q.Get("numwant") != numWant || q.Get("no_peer_id") != "1" {
++			t.Errorf("unexpected query for tracker announce: %s", r.URL.RawQuery)
++		}
++
++		var keys []string
++		for field := range strings.SplitSeq(announce, "&") {
++			key, _, _ := strings.Cut(field, "=")
++			keys = append(keys, key)
++		}
++		wantKeys := strings.Fields("info_hash peer_id port uploaded downloaded left corrupt key event numwant compact no_peer_id supportcrypto")
++		if !slices.Equal(keys, wantKeys) {
++			t.Errorf("tracker announce keys = %v, want %v", keys, wantKeys)
++		}
++
+ 		_ = bencode.NewEncoder(w).Encode(map[string]any{"interval": 1800, "peers": compactPeer(t, s.Addr)})
++
++		if isStopped {
++			select {
++			case stopped <- struct{}{}:
++			default:
++			}
++		}
+ 	}))
+ 	t.Cleanup(tracker.Close)
+ 	p := proxytest.Start(t, "http")
+ 	h := newHarness(t, withTrackers, withProxy(p, map[string]any{"proxyPeerConnections": false}))
+ 
+-	hash := addViaTracker(t, h, s, tracker.URL+"/announce")
++	hash := addViaTracker(t, h, s, tracker.URL+"/announce?"+trackerQuery)
+ 	h.waitFor(hash, "download", func(st Torrent) bool { return st.Complete })
+ 	u, _ := url.Parse(tracker.URL)
+ 	if !requested(p, "tcp "+u.Host) {
+@@ -126,6 +168,68 @@ func TestProxyHTTPTracker(t *testing.T) {
+ 	if requested(p, "tcp "+s.Addr) {
+ 		t.Fatalf("the peer connection went through the proxy: %v", p.Requests())
+ 	}
++
++	if err := h.engine.Stop(context.Background(), hash); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case <-stopped:
++	case <-time.After(5 * time.Second):
++		t.Fatal("tracker did not receive the stopped announce")
++	}
++}
++
++func TestHTTPTrackerAnnounceKey(t *testing.T) {
++	e := &Engine{log: slog.New(slog.DiscardHandler)}
++	cfg := e.clientConfig(0, settings.Defaults(t.TempDir()))
++	keyFor := func(infoHash string) string {
++		t.Helper()
++
++		query := url.Values{"compact": {"1"}, "downloaded": {"0"}, "info_hash": {infoHash}, "key": {"0"}}
++		r := &http.Request{URL: &url.URL{RawQuery: query.Encode()}}
++
++		if err := cfg.HttpRequestDirector(r); err != nil {
++			t.Fatal(err)
++		}
++
++		return r.URL.Query().Get("key")
++	}
++
++	first := strings.Repeat("\x01", 20)
++	key := keyFor(first)
++
++	if again := keyFor(first); again != key {
++		t.Errorf("same torrent got keys %q and %q", key, again)
++	}
++
++	if other := keyFor(strings.Repeat("\x02", 20)); other == key {
++		t.Errorf("different torrents got the same key %q", key)
++	}
++}
++
++func TestHTTPTrackerErrorLoggedAtInfo(t *testing.T) {
++	s := newSeeder(t, map[string]int{"x.bin": 64 << 10})
++	tracker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		http.Error(w, "tracker offline", http.StatusServiceUnavailable)
++	}))
++	t.Cleanup(tracker.Close)
++
++	logs := &testLog{}
++	h := newHarness(t, withTrackers, func(h *harness) {
++		h.log = slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelInfo}))
++	})
++	addViaTracker(t, h, s, tracker.URL+"/announce")
++
++	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
++		for line := range strings.SplitSeq(logs.String(), "\n") {
++			if strings.Contains(line, "level=INFO msg=announced") &&
++				strings.Contains(line, "503 Service Unavailable") && strings.Contains(line, "tracker offline") {
++				return
++			}
++		}
++	}
++
++	t.Fatalf("tracker error missing from INFO logs:\n%s", logs)
+ }
+ 
+ // TestProxyUDPTracker announces to a UDP tracker through a SOCKS5 proxy's

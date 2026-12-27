@@ -116,9 +116,7 @@ grafana:
         - '-X=main.buildBranch=main'
         - '-X=main.buildstamp={{ .CommitTimestamp }}'
       before:
-        - npm install -g pnpm@12
-        - pnpm install --frozen-lockfile
-        - bash scripts/build-frontend.sh
+        - npx --yes --package=node@26 --package=pnpm@12 -c 'pnpm install --frozen-lockfile && bash scripts/build-frontend.sh'
 
 grafana-prometheus-datasource:
   source: grafana/grafana-prometheus-datasource
@@ -217,6 +215,23 @@ openldap:
           - openldap27-server
           - FreeBSD-libsqlite3
     entrypoint: /usr/local/libexec/slapd
+
+piecemeal:
+  source: sebdanielsson/piecemeal
+  builder: go
+  packages:
+    piecemeal:
+      vendor: true
+      ldflags:
+        - '-X=main.version={{ .Version }}'
+      before:
+        - npx --yes --package=node@26 --package=pnpm@12 -c 'pnpm -C web install --frozen-lockfile && pnpm -C web build'
+      container:
+        env:
+          PIECEMEAL_DATA_DIR: /data
+          PIECEMEAL_DOWNLOAD_DIR: /downloads
+        user: piecemeal=850  # qbittorrent
+        script: install -d -o 850 -g 850 data downloads
 
 pocket-id:
   container:

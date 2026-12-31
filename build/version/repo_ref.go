@@ -348,5 +348,5 @@ func (rr *ReleaseRef) UnmarshalYAML(b []byte) (err error) {
 }
 
 var (
-	commitRegex = regexp.MustCompile("^[0-9a-f]{1,40}$")
+	commitRegex = regexp.MustCompile("^[0-9a-f]{40,64}$")
 )

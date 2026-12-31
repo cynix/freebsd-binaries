@@ -174,22 +174,19 @@ herdr-titles:
     herdr-titles:
       main: .
 
-jdownloader:
-  arch: [amd64]
-  container:
-    assets:
-      - file: https://installer.jdownloader.org/JDownloader.jar
-        version:
-          url: https://svn.jdownloader.org/build.php
-          regex: 'Latest Revision:[^\d]+(?P<version>\d+)'
-        dst: /bootstrap/
-      - pkg:
-          - ca_root_nss
-          - openjdk21-jre
-    env:
-      JD_HOME: /jdownloader
-    user: jdownloader=10000
-    entrypoint: /entrypoint.sh
+gorp:
+  source:
+    repo: lochgeo/gorp
+    ref: commit:7054380362edee635e9cbc459585f1dd7613a7be4eac9f30fc6233bb65ce961a
+    version: 0.1.0+git.20261221074700.1
+  builder: go
+  packages:
+    gorp:
+      main: ./cmd/gorp
+      ldflags:
+        - -X=main.version={{ .Version }}
+        - -X=main.commit={{ .ShortCommit }}
+        - -X=main.buildDate={{ .Date }}
 
 node_exporter:
   source: prometheus/node_exporter

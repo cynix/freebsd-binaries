@@ -1,0 +1,752 @@
+diff --git a/docs/authentication.md b/docs/authentication.md
+index 92c2d6b..12895fe 100644
+--- a/docs/authentication.md
++++ b/docs/authentication.md
+@@ -1,15 +1,24 @@
+ # Authentication
+ 
+-Gorp verifies compact JWS access tokens locally using public keys fetched from each configured issuer's JWKS endpoint. It does not call introspection endpoints, and the verified token is not forwarded upstream by default — routes can opt in with `forward_authorization: true` to pass the original `Authorization` header unchanged while still receiving identity headers. This page documents token requirements, claims validation, algorithms, keys, JWKS refresh behavior, failure reasons, and testing techniques.
++Gorp verifies compact JWS access tokens locally using public keys fetched from each configured issuer's JWKS endpoint. It does not call introspection endpoints, and the verified token is not forwarded upstream by default — routes can opt in with `forward_authorization: true` to pass the original credential header unchanged while still receiving identity headers. This page documents token requirements, claims validation, algorithms, keys, JWKS refresh behavior, failure reasons, and testing techniques.
+ 
+ ## Trust model
+ 
+ - Gorp trusts the **issuer string** configured in `issuers[]` and the keys published at that issuer's `jwks_url`.
+-- A request to a route with `auth: true` (the default) must carry `Authorization: Bearer <compact JWS>`.
++- A request to a route with `auth: true` (the default) must carry `Authorization: Bearer <compact JWS>` or a compact JWS in the header configured by `token.header` (see [Request token headers](#request-token-headers)).
+ - Gorp verifies the signature and validates claims. On success it derives an identity and injects trusted headers upstream (see [Headers](headers.md)).
+-- By default the client's `Authorization` header is stripped before proxying (`forward_authorization: false`). Upstreams authenticate requests by trusting the injected identity headers and the network boundary; they should not be exposed directly to clients. Set `forward_authorization: true` on a route only when its upstream also needs the original bearer token (see [Forwarding authorization](headers.md#forwarding-authorization)).
++- By default the client's credential headers are stripped before proxying (`forward_authorization: false`). Upstreams authenticate requests by trusting the injected identity headers and the network boundary; they should not be exposed directly to clients. Set `forward_authorization: true` on a route only when its upstream also needs the original bearer token (see [Forwarding authorization](headers.md#forwarding-authorization)).
+ - Gorp never holds signing private keys.
+ 
++## Request token headers
++
++Set `token.header` to accept a raw JWT from an additional request header, for example `X-Access-Token: <JWT>`.
++
++```yaml
++token:
++  header: X-Access-Token
++```
++
+ ## Token format requirements
+ 
+ - **Compact JWS only:** three base64url parts `header.payload.signature`; JWS JSON serialization and JWE are rejected (`invalid_token`).
+@@ -155,8 +164,8 @@ All authentication/authorization errors are JSON with `error` and `reason`. Ever
+ 
+ | Condition | Status | `error` | `reason` |
+ |---|---:|---|---|
+-| No `Authorization` header | 401 | `unauthorized` | `missing_token` |
+-| Malformed `Authorization` scheme / empty bearer / multiple `Authorization` values / not compact 3-part JWS / missing `kid` / invalid JSON/base64 / unsupported `crit` | 401 | `unauthorized` | `invalid_token` |
++| Credential header absent or blank | 401 | `unauthorized` | `missing_token` |
++| Malformed `Authorization` scheme / empty bearer / multiple credential header values / not compact 3-part JWS / missing `kid` / invalid JSON/base64 / unsupported `crit` | 401 | `unauthorized` | `invalid_token` |
+ | Token longer than `token.max_size_bytes` | 401 | `unauthorized` | `token_too_large` |
+ | `iss` does not match any configured issuer | 401 | `unauthorized` | `unknown_issuer` |
+ | Post-claim issuer mismatch (defensive) | 401 | `unauthorized` | `wrong_issuer` |
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 7dfc043..e0f9b0c 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -131,6 +131,7 @@ Unmatched-route requests are logged with `"route":"unmatched"` when sampled. Hea
+ 
+ | Field | Type | Default | Meaning / constraints |
+ |---|---|---|---|
++| `header` | string | unset | Additional request header for a raw compact JWT, such as `X-Access-Token`. Must differ from the request ID header. If an authenticated route enables `forward_authorization`, must also differ from `X-Forwarded-For` and configured identity headers. See [Request token headers](authentication.md#request-token-headers). |
+ | `clock_skew` | duration | `30s` | Leeway applied to `exp`, `nbf`, and `iat`. Must be ≥ 0. `exp` is valid while `now <= exp + skew`; `nbf` is valid when `now + skew >= nbf`; `iat` must not be more than `skew` in the future. |
+ | `max_lifetime` | duration | `0s` (disabled) | Maximum allowed token lifetime (`exp - iat`). When > 0, `iat` is required (`invalid_claims` if missing/invalid) and tokens with `exp - iat > max_lifetime + clock_skew` are rejected with `401 token_too_long_lived`. Must be ≥ 0. Recommend a finite value aligned with issuer token TTLs (e.g. up to 2x expected access-token lifetime). |
+ | `max_size_bytes` | int | `12288` | Maximum accepted compact token length in bytes (the token string, not including the `Bearer ` prefix). Must be > 0. |
+@@ -245,7 +246,7 @@ Behavior details (conditional refresh, rotation, retries, key validation) are co
+ | `upstream` | string | — | Single upstream absolute `http://`/`https://` URL. Mutually exclusive with `upstreams`. |
+ | `upstreams` | list of strings | — | One or more unique upstream URLs (round-robin). Mutually exclusive with `upstream`. |
+ | `auth` | bool | `true` | Require a valid bearer token and inject identity headers. Set `false` for explicitly public routes. |
+-| `forward_authorization` | bool | `false` | When true, forwards the incoming `Authorization` header to the upstream unchanged after header filtering. On authenticated routes the token is still verified and identity headers are still injected; on public routes it is forwarded as-is without verification. `Proxy-Authorization` is always stripped. `Authorization` remains non-allowlistable; use this field to forward it. |
++| `forward_authorization` | bool | `false` | When true, forwards the incoming `Authorization` header to the upstream unchanged after header filtering. On authenticated routes the token is still verified and identity headers are still injected; on public routes it is forwarded as-is without verification. If the verified token came from `token.header`, Gorp forwards that header under its configured name. `Proxy-Authorization` is always stripped. `Authorization` remains non-allowlistable; use this field to forward it. |
+ | `preserve_host` | bool | `true` | When true (default), the client's incoming `Host` header is forwarded to upstreams (supports upstream virtual-host routing). Set `false` to rewrite `Host` to the selected upstream URL's host, preventing client-controlled virtual-host confusion on shared/catch-all upstreams. |
+ | `required_scopes` | list of strings | `[]` | All listed scopes must be present in the token `scope`. Missing → `403 insufficient_scope`. Not allowed when `auth: false`. |
+ | `allowed_issuers` | list of strings | `[]` | If non-empty, the verified token's issuer must be in this list, else `403 issuer_not_allowed`. Every value must exactly match a configured `issuers[].issuer`. Not allowed when `auth: false`. |
+diff --git a/docs/headers.md b/docs/headers.md
+index b288e53..27732e1 100644
+--- a/docs/headers.md
++++ b/docs/headers.md
+@@ -8,7 +8,7 @@ Headers are where authentication results turn into upstream identity and where e
+ 
+ For every request handled by a proxy route, Gorp:
+ 
+-1. If `forward_authorization: true` on the route, remembers the incoming `Authorization` header value(s) for later restoration. It always removes `Proxy-Authorization`; it removes `Authorization` unless that route opted in.
++1. If `forward_authorization: true` on the route, remembers the incoming `Authorization` header value(s) for later restoration. It always removes `Proxy-Authorization`; it removes `Authorization` unless that route opted in. It also strips the configured token header unless an authenticated route verified the JWT from that header and opted in.
+ 2. Removes all headers starting with `X-Gorp-` (case-insensitive), regardless of whether you rename your identity headers.
+ 3. Removes any header configured as an identity or extra-claim header under `headers.identity` (so custom names are also protected from spoofing).
+ 4. Lets Go's `httputil.ReverseProxy` remove hop-by-hop headers (`Connection`, `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`, plus headers named by `Connection`).
+@@ -20,17 +20,17 @@ If a global or route-level allowlist is configured, step 5 changes:
+ 
+ > Only inbound headers whose canonical name is in the effective allowlist pass through. Everything else is deleted before proxying.
+ 
+-If the route sets `forward_authorization: true`, the remembered `Authorization` value is restored after allowlist pruning, so it passes even though `Authorization` itself cannot be allowlisted. See [Forwarding Authorization](#forwarding-authorization).
++If the route sets `forward_authorization: true`, the remembered header is restored after allowlist pruning, so it passes even though `Authorization` itself cannot be allowlisted. See [Forwarding Authorization](#forwarding-authorization).
+ 
+ ## Order of operations
+ 
+ ```text
+ inbound client headers
+-  │  if forward_authorization: remember incoming Authorization
+-  │  strip Authorization (unless remembered), Proxy-Authorization, X-Gorp-*,
++  │  if forward_authorization: remember incoming Authorization or verified token header
++  │  strip Authorization, Proxy-Authorization, X-Gorp-*, configured token header,
+   │    configured identity/extra header names
+   │  if effective allowlist exists: keep only allowlisted names
+-  │  if forward_authorization: restore remembered Authorization
++  │  if forward_authorization: restore remembered header
+   │  set request ID header (reused or generated)  ← always added, independent of allowlist
+   │  if authenticated: inject identity headers + configured extra claim headers
+   ▼
+@@ -41,7 +41,7 @@ Consequences worth knowing:
+ 
+ - **Identity headers cannot be blocked by the allowlist.** An allowlist controls *client* headers; Gorp's injected identity headers bypass it.
+ - **Reserved headers cannot be allowlisted.** Config validation rejects `Authorization`, `Proxy-Authorization`, hop-by-hop headers, and any `X-Gorp-*` entry. Use `forward_authorization: true` on a route to forward `Authorization`.
+-- **`forward_authorization` bypasses the allowlist for `Authorization` only.** Other non-allowlisted client headers are still dropped, and `Proxy-Authorization` is always stripped.
++- **`forward_authorization` bypasses the allowlist for `Authorization` and the verified token header.** Other non-allowlisted client headers are still dropped, and `Proxy-Authorization` is always stripped.
+ - **Request ID bypasses the allowlist** because it is set after pruning. A valid incoming `X-Request-Id` is reused even if `X-Request-Id` is not on the allowlist; otherwise one is generated.
+ - **Header names are matched case-insensitively** and canonicalized (`x-request-id` becomes `X-Request-Id`).
+ - **Underscore variants of reserved headers are stripped too.** CGI-style upstreams (PHP-FPM/Apache and similar) normalize `-` and `_` to the same environment variable, so `X_Gorp_Subject` could otherwise collide with the injected `X-Gorp-Subject` (`HTTP_X_GORP_SUBJECT`). Trusted-header stripping therefore also removes dash/underscore variants of `X-Gorp-*`, `Authorization`/`Proxy-Authorization`, and every configured identity/extra-claim header name, in either direction (including configured names that themselves contain underscores).
+@@ -132,11 +132,12 @@ Details:
+ 
+ - The forwarded value is the **incoming header value(s) unchanged**; Gorp does not re-serialize or strip the `Bearer ` prefix.
+ - `Authorization` is restored after allowlist pruning, so it does not need to be (and cannot be) listed in `headers.allowlist` or `header_allowlist`. All other allowlist rules still apply: non-allowlisted headers are dropped.
++- If an authenticated route verifies a JWT from the header named by `token.header`, `forward_authorization: true` forwards that header unchanged after allowlist pruning. Gorp strips the configured token header on all other routes.
+ - `Proxy-Authorization` is **always** stripped, even with `forward_authorization: true`.
+ - Identity spoofing protections are unaffected: inbound `X-Gorp-*`/configured identity headers are stripped and replaced with verified headers on authenticated routes.
+ - On `auth: true` routes the token is verified first; an invalid token receives `401` and is never forwarded. On `auth: false` routes the header is forwarded as-is and the upstream owns all validation.
+-- Per-route opt-in limits exposure: keep forwarding off for routes that don't need the raw token. For routes that opt in, make sure upstream access logs/tracing and any proxies in between are configured not to record `Authorization` headers.
+-- **Duplicate `Authorization` headers:** authenticated routes reject requests with more than one `Authorization` header value (`401 invalid_token`) before verification, so ambiguous credentials never reach verification or the upstream. On `auth: false` routes with `forward_authorization: true`, only the first `Authorization` value is forwarded.
++- Per-route opt-in limits exposure: keep forwarding off for routes that don't need the raw token. For routes that opt in, make sure upstream access logs/tracing and any proxies in between are configured not to record `Authorization` or the configured token header.
++- **Duplicate credential headers:** authenticated routes reject requests with more than one credential header value (`401 invalid_token`) before verification, so ambiguous credentials never reach verification or the upstream. On `auth: false` routes with `forward_authorization: true`, only the first `Authorization` value is forwarded.
+ - If you rotate identity header names to a custom namespace, forwarding the original token still works the same way; the upstream can choose to trust the token directly or the identity headers.
+ 
+ ## Identity headers
+diff --git a/internal/app/app_test.go b/internal/app/app_test.go
+index 7c91fe7..56d52fd 100644
+--- a/internal/app/app_test.go
++++ b/internal/app/app_test.go
+@@ -348,6 +348,78 @@ func TestAllowlistConfiguredDoesNotWarnPassThrough(t *testing.T) {
+ 	}
+ }
+ 
++func TestJWTRequestHeaders(t *testing.T) {
++	const tokenHeader = "X-Access-Token"
++
++	env := newTestEnv(t)
++	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.Header.Get(tokenHeader) != "" || r.Header.Get("Authorization") != "" {
++			http.Error(w, "credential header reached upstream", http.StatusInternalServerError)
++			return
++		}
++		_, _ = io.WriteString(w, r.Header.Get("X-Gorp-Subject"))
++	}))
++	t.Cleanup(upstream.Close)
++
++	content := env.configYAML("v1", time.Second)
++	content = strings.Replace(content, env.upstream.URL, upstream.URL, 1)
++	content = strings.Replace(content, "token:\n", "token:\n  header: x-access-token\n", 1)
++	content = strings.Replace(content, "    - X-Request-Id\n", "    - X-Request-Id\n    - "+tokenHeader+"\n", 1)
++	if err := os.WriteFile(env.configPath, []byte(content), 0o600); err != nil {
++		t.Fatal(err)
++	}
++
++	a, err := New(env.configPath, "testver", "commit1", "date1", testLogger(), metrics.New("testver"))
++	if err != nil {
++		t.Fatalf("New: %v", err)
++	}
++
++	jwt := env.token(t)
++
++	for _, tc := range []struct {
++		name    string
++		headers http.Header
++		reason  string
++	}{
++		{name: "bearer", headers: http.Header{"Authorization": {"Bearer " + jwt}}},
++		{name: "custom header", headers: http.Header{tokenHeader: {jwt}}},
++		{name: "basic with JWT", headers: http.Header{"Authorization": {"Basic " + jwt}}, reason: "invalid_token"},
++		{name: "prefixed custom header", headers: http.Header{tokenHeader: {"Bearer " + jwt}}, reason: "invalid_token"},
++		{name: "duplicate custom header", headers: http.Header{tokenHeader: {jwt, jwt}}, reason: "invalid_token"},
++		{name: "both headers", headers: http.Header{"Authorization": {"Bearer " + jwt}, tokenHeader: {jwt}}, reason: "invalid_token"},
++		{name: "empty custom header", headers: http.Header{tokenHeader: {" "}}, reason: "missing_token"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			req := httptest.NewRequest(http.MethodGet, "/", nil)
++			req.Header = tc.headers
++			rec := httptest.NewRecorder()
++
++			a.State().Proxy.ServeHTTP(rec, req)
++
++			if tc.reason == "" {
++				if rec.Code != http.StatusOK || rec.Body.String() != "lochan" {
++					t.Fatalf("expected verified subject upstream, got %d %s", rec.Code, rec.Body.String())
++				}
++
++				return
++			}
++
++			if rec.Code != http.StatusUnauthorized {
++				t.Fatalf("status = %d, want 401", rec.Code)
++			}
++
++			var body map[string]string
++			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
++				t.Fatalf("decode response: %v", err)
++			}
++
++			if got := body["reason"]; got != tc.reason {
++				t.Fatalf("reason = %q, want %q", got, tc.reason)
++			}
++		})
++	}
++}
++
+ func TestAppReloadDrainAdminAndProxy(t *testing.T) {
+ 	env := newTestEnv(t)
+ 	m := metrics.New("testver")
+diff --git a/internal/config/config.go b/internal/config/config.go
+index b99a099..a73a7de 100644
+--- a/internal/config/config.go
++++ b/internal/config/config.go
+@@ -14,6 +14,7 @@ import (
+ 	"net/textproto"
+ 	"net/url"
+ 	"os"
++	"slices"
+ 	"strconv"
+ 	"strings"
+ 	"time"
+@@ -168,8 +169,9 @@ func (c VerifiedCacheConfig) EffectiveTTL() time.Duration {
+ 	return c.TTL.Duration
+ }
+ 
+-// TokenConfig configures token verification limits and the global algorithm allowlist.
++// TokenConfig configures token extraction, verification limits, and the global algorithm allowlist.
+ type TokenConfig struct {
++	Header        string              `yaml:"header"`
+ 	ClockSkew     Duration            `yaml:"clock_skew"`
+ 	MaxLifetime   Duration            `yaml:"max_lifetime"`
+ 	MaxSizeBytes  int                 `yaml:"max_size_bytes"`
+@@ -648,6 +650,21 @@ func (c *Config) Validate() error {
+ 		return fmt.Errorf("logging.access_log_sample_rate must be between 0 and 1")
+ 	}
+ 
++	if c.Token.Header != "" {
++		name := strings.TrimSpace(c.Token.Header)
++		if !validHeaderFieldName(name) {
++			return fmt.Errorf("token.header %q is not a valid HTTP header name", c.Token.Header)
++		}
++		if isNonAllowlistableHeaderName(name) || strings.EqualFold(name, "Host") {
++			return fmt.Errorf("token.header %q is reserved", name)
++		}
++		if normalizeHeaderCollisionName(name) == normalizeHeaderCollisionName(c.Server.RequestIDHeader) {
++			return fmt.Errorf("token.header %q collides with server.request_id_header", name)
++		}
++
++		c.Token.Header = textproto.CanonicalMIMEHeaderKey(name)
++	}
++
+ 	if c.Token.ClockSkew.Duration < 0 {
+ 		return fmt.Errorf("token.clock_skew must not be negative")
+ 	}
+@@ -879,6 +896,18 @@ func (c *Config) validateHeaders() error {
+ 	}
+ 	id.ExtraClaims = extra
+ 
++	if c.Token.Header != "" && slices.ContainsFunc(c.Routes, func(route RouteConfig) bool {
++		return route.RequiresAuth() && route.ForwardAuthorization
++	}) {
++		name := normalizeHeaderCollisionName(c.Token.Header)
++		if name == "x-forwarded-for" {
++			return fmt.Errorf("token.header %q is managed by the proxy and cannot be forwarded", c.Token.Header)
++		}
++		if _, collision := identityNames[name]; collision {
++			return fmt.Errorf("token.header %q collides with a headers.identity header after dash/underscore normalization", c.Token.Header)
++		}
++	}
++
+ 	if c.Server.RequestIDHeader != "" {
+ 		if _, collision := identityNames[normalizeHeaderCollisionName(c.Server.RequestIDHeader)]; collision {
+ 			return fmt.Errorf("server.request_id_header %q collides with a headers.identity header after dash/underscore normalization", c.Server.RequestIDHeader)
+diff --git a/internal/config/config_test.go b/internal/config/config_test.go
+index 1625c6e..c8e59b8 100644
+--- a/internal/config/config_test.go
++++ b/internal/config/config_test.go
+@@ -382,6 +382,8 @@ func TestRouteLevelPoliciesAndHeaderOverrides(t *testing.T) {
+ 
+ func TestAdvancedConfigValidationErrors(t *testing.T) {
+ 	base := validYAML
++	forwarding := strings.Replace(base, "  - path: \"/\"\n", "  - path: \"/\"\n    forward_authorization: true\n", 1)
++
+ 	cases := []struct {
+ 		name    string
+ 		content string
+@@ -398,6 +400,11 @@ func TestAdvancedConfigValidationErrors(t *testing.T) {
+ 		{"pprof without admin", strings.Replace(base, "metrics:\n  listen: \":9090\"", "metrics:\n  listen: \":9090\"\nadmin:\n  pprof_enabled: true", 1), "requires admin.listen"},
+ 		{"invalid admin listen", strings.Replace(base, "metrics:\n  listen: \":9090\"", "metrics:\n  listen: \":9090\"\nadmin:\n  listen: localhost", 1), "host:port"},
+ 		{"access log rate too high", strings.Replace(base, "metrics:\n  listen: \":9090\"", "metrics:\n  listen: \":9090\"\nlogging:\n  access_log_sample_rate: 1.5", 1), "between 0 and 1"},
++		{"invalid token header", strings.Replace(base, "token:\n", "token:\n  header: Bad Header\n", 1), "token.header"},
++		{"reserved token header", strings.Replace(base, "token:\n", "token:\n  header: authorization\n", 1), "reserved"},
++		{"forwarding proxy-managed token header", strings.Replace(forwarding, "token:\n", "token:\n  header: X-Forwarded-For\n", 1), "cannot be forwarded"},
++		{"token header collides with request ID", strings.Replace(base, "token:\n", "token:\n  header: x_request_id\n", 1), "collides with server.request_id_header"},
++		{"forwarded token header collides with identity", strings.Replace(forwarding, "token:\n", "token:\n  header: X_Gorp_Subject\n", 1), "collides with a headers.identity header"},
+ 		{"reserved identity header", strings.Replace(base, "token:\n", "headers:\n  identity:\n    subject: Authorization\ntoken:\n", 1), "reserved"},
+ 		{"duplicate identity header", strings.Replace(base, "token:\n", "headers:\n  identity:\n    subject: X-Same\n    client_id: x-same\ntoken:\n", 1), "duplicated"},
+ 		{"bad extra claim header", strings.Replace(base, "token:\n", "headers:\n  identity:\n    extra_claims:\n      \"Bad Header\": tenant\ntoken:\n", 1), "not a valid HTTP header name"},
+diff --git a/internal/proxy/fuzz_test.go b/internal/proxy/fuzz_test.go
+index 0905363..85ebff1 100644
+--- a/internal/proxy/fuzz_test.go
++++ b/internal/proxy/fuzz_test.go
+@@ -6,18 +6,27 @@ import (
+ 	"testing"
+ )
+ 
+-func FuzzExtractBearer(f *testing.F) {
++func FuzzExtractToken(f *testing.F) {
+ 	for _, seed := range []string{"", "Bearer abc", "Basic abc", "Bearer", "bearer a b", "Bearer a b", "\x00"} {
+-		f.Add(seed)
++		f.Add(seed, false)
+ 	}
+-	f.Fuzz(func(t *testing.T, header string) {
+-		token, err := extractBearer(header)
++	f.Add("a.b.c", true)
++
++	f.Fuzz(func(t *testing.T, value string, useCustomHeader bool) {
++		const customHeader = "X-Access-Token"
++		name := "Authorization"
++		if useCustomHeader {
++			name = customHeader
++		}
++
++		token, err := extractToken(http.Header{name: {value}}, customHeader)
+ 		if err == nil {
+ 			if token == "" {
+ 				t.Fatal("nil error with empty token")
+ 			}
+ 			return
+ 		}
++
+ 		if err.Status != http.StatusUnauthorized || err.Reason == "" {
+ 			t.Fatalf("unexpected error: %+v", err)
+ 		}
+diff --git a/internal/proxy/proxy.go b/internal/proxy/proxy.go
+index 48a83f6..74aedac 100644
+--- a/internal/proxy/proxy.go
++++ b/internal/proxy/proxy.go
+@@ -160,6 +160,7 @@ type Handler struct {
+ 	maxRequestBodyBytes int64
+ 	maxURLLength        int
+ 	requestIDHeader     string
++	tokenHeader         string
+ 	identity            identityHeaderNames
+ 	reservedHeaders     map[string]struct{}
+ 	// reservedNormalized holds reserved names lowercased with '_' folded to
+@@ -225,6 +226,11 @@ func newHandler(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics,
+ 		reserved[canonical] = struct{}{}
+ 	}
+ 
++	tokenHeader := textproto.CanonicalMIMEHeaderKey(cfg.Token.Header)
++	if tokenHeader != "" {
++		reserved[tokenHeader] = struct{}{}
++	}
++
+ 	reservedNormalized := make(map[string]struct{}, len(reserved))
+ 	for name := range reserved {
+ 		reservedNormalized[normalizeHeaderCollisionName(name)] = struct{}{}
+@@ -366,6 +372,7 @@ func newHandler(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics,
+ 		maxRequestBodyBytes:  cfg.Server.MaxRequestBodyBytes,
+ 		maxURLLength:         cfg.Server.MaxURLLength,
+ 		requestIDHeader:      requestIDHeader,
++		tokenHeader:          tokenHeader,
+ 		identity:             identity,
+ 		reservedHeaders:      reserved,
+ 		reservedNormalized:   reservedNormalized,
+@@ -540,20 +547,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 
+ 	var identity *auth.Identity
+ 	if route.requiresAuth {
+-		if len(r.Header.Values("Authorization")) > 1 {
+-			dupErr := &auth.AuthError{
+-				Status:  http.StatusUnauthorized,
+-				Reason:  auth.ReasonInvalidToken,
+-				Message: "multiple Authorization headers are not allowed",
+-			}
+-			h.metrics.IncAuthFailure("", "", dupErr.Reason)
+-			writeAuthError(rec, dupErr)
+-			return
+-		}
+-		token, bearerErr := extractBearer(r.Header.Get("Authorization"))
+-		if bearerErr != nil {
+-			h.metrics.IncAuthFailure("", "", bearerErr.Reason)
+-			writeAuthError(rec, bearerErr)
++		token, tokenErr := extractToken(r.Header, h.tokenHeader)
++		if tokenErr != nil {
++			h.metrics.IncAuthFailure("", "", tokenErr.Reason)
++			writeAuthError(rec, tokenErr)
+ 			return
+ 		}
+ 		var err error
+@@ -594,11 +591,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 
+ 	// Preserve only the first Authorization value when this route opts in.
+-	// Authenticated routes have already rejected duplicate values above.
+-	var forwardedAuthorization []string
++	// If authentication used the configured token header, preserve that header instead.
++	// Authenticated routes have already rejected multiple credential values above.
++	var forwardedHeader string
++	var forwardedValues []string
++
+ 	if route.forwardAuthorization {
+-		if values := r.Header.Values("Authorization"); len(values) > 0 {
+-			forwardedAuthorization = []string{values[0]}
++		forwardedHeader = "Authorization"
++		values := r.Header.Values(forwardedHeader)
++		if len(values) == 0 && route.requiresAuth && h.tokenHeader != "" {
++			forwardedHeader = h.tokenHeader
++			values = r.Header.Values(forwardedHeader)
++		}
++		if len(values) > 0 {
++			forwardedValues = values[:1]
+ 		}
+ 	}
+ 
+@@ -613,8 +619,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 			pruneHeaders(r.Trailer, route.allowedHeaders)
+ 		}
+ 	}
+-	if len(forwardedAuthorization) > 0 {
+-		r.Header["Authorization"] = forwardedAuthorization
++
++	if len(forwardedValues) > 0 {
++		r.Header[forwardedHeader] = forwardedValues
+ 	}
+ 	if h.requestIDHeader != "" && requestID != "" {
+ 		r.Header.Set(h.requestIDHeader, requestID)
+@@ -751,23 +758,47 @@ func rejectOverloaded(w http.ResponseWriter) {
+ 	})
+ }
+ 
+-func extractBearer(header string) (string, *auth.AuthError) {
+-	if strings.TrimSpace(header) == "" {
+-		return "", &auth.AuthError{
+-			Status:  http.StatusUnauthorized,
+-			Reason:  auth.ReasonMissingToken,
+-			Message: "authorization bearer token is required",
+-		}
++func extractToken(headers http.Header, tokenHeader string) (string, *auth.AuthError) {
++	authorization := headers.Values("Authorization")
++	var customValues []string
++	if tokenHeader != "" {
++		customValues = headers.Values(tokenHeader)
+ 	}
+-	parts := strings.Fields(header)
+-	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || parts[1] == "" {
++
++	if len(authorization)+len(customValues) > 1 {
+ 		return "", &auth.AuthError{
+ 			Status:  http.StatusUnauthorized,
+ 			Reason:  auth.ReasonInvalidToken,
+-			Message: "authorization header must use the Bearer scheme",
++			Message: "multiple token header values are not allowed",
+ 		}
+ 	}
+-	return parts[1], nil
++
++	switch {
++	case len(customValues) == 1:
++		if token := strings.TrimSpace(customValues[0]); token != "" {
++			return token, nil
++		}
++
++	case len(authorization) == 1:
++		parts := strings.Fields(authorization[0])
++		if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
++			return parts[1], nil
++		}
++
++		if len(parts) > 0 {
++			return "", &auth.AuthError{
++				Status:  http.StatusUnauthorized,
++				Reason:  auth.ReasonInvalidToken,
++				Message: "authorization header must use the Bearer scheme",
++			}
++		}
++	}
++
++	return "", &auth.AuthError{
++		Status:  http.StatusUnauthorized,
++		Reason:  auth.ReasonMissingToken,
++		Message: "authorization token is required",
++	}
+ }
+ 
+ func (h *Handler) stripTrustedHeaders(hdr http.Header) {
+@@ -1247,77 +1278,51 @@ func (t *routeTransport) releaseProbe() {
+ 	t.probeInFlight.Store(false)
+ }
+ 
+-// probeRoundTrip makes the single admitted half-open attempt. A successful
+-// attempt marks the target up and normal rotation resumes.
+-func (t *routeTransport) probeRoundTrip(req *http.Request) (*http.Response, error) {
+-	if t.fastTarget != nil {
+-		start := time.Now()
+-		resp, err := t.base.RoundTrip(req)
+-		t.metrics.ObserveUpstream(time.Since(start))
+-		if err != nil {
+-			t.fastTarget.markDown(time.Now(), t.cooldown)
+-			return nil, err
+-		}
+-		t.fastTarget.markUp()
+-		return resp, nil
+-	}
+-	target := t.pickTarget(time.Now())
+-	outreq := rewriteTarget(req, target.url, t.preserveHost)
+-	start := time.Now()
+-	resp, err := t.base.RoundTrip(outreq)
+-	t.metrics.ObserveUpstream(time.Since(start))
+-	if err != nil {
+-		target.markDown(time.Now(), t.cooldown)
+-		return nil, err
+-	}
+-	target.markUp()
+-	return resp, nil
+-}
+-
+ func (t *routeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
++	ctx := req.Context()
++	if err := context.Cause(ctx); err != nil {
++		return nil, err
++	}
++
+ 	if len(t.targets) == 0 {
+ 		return nil, errAllUpstreamsDown
+ 	}
++
++	attempts := 1
+ 	if t.allTargetsDown(time.Now()) {
+ 		if !t.tryAcquireProbe(time.Now()) {
+ 			return nil, errAllUpstreamsDown
+ 		}
+ 		defer t.releaseProbe()
+-		return t.probeRoundTrip(req)
+-	}
+-	if t.fastTarget != nil {
+-		start := time.Now()
+-		resp, err := t.base.RoundTrip(req)
+-		t.metrics.ObserveUpstream(time.Since(start))
+-		if err != nil {
+-			t.fastTarget.markDown(time.Now(), t.cooldown)
+-			return nil, err
+-		}
+-		t.fastTarget.markUp()
+-		return resp, nil
+-	}
+-	attempts := 1
+-	if t.retries > 0 && canRetryRequest(req) {
++	} else if t.retries > 0 && canRetryRequest(req) {
+ 		attempts += t.retries
+ 	}
++
+ 	var lastErr error
+ 	for attempt := 0; attempt < attempts; attempt++ {
+-		target := t.pickTarget(time.Now())
+-		outreq := rewriteTarget(req, target.url, t.preserveHost)
++		target := t.fastTarget
++		outreq := req
++		if target == nil {
++			target = t.pickTarget(time.Now())
++			outreq = rewriteTarget(req, target.url, t.preserveHost)
++		}
++
+ 		start := time.Now()
+ 		resp, err := t.base.RoundTrip(outreq)
+ 		t.metrics.ObserveUpstream(time.Since(start))
+-		if err != nil {
+-			target.markDown(time.Now(), t.cooldown)
+-			lastErr = err
+-			continue
++		if err == nil {
++			target.markUp()
++			return resp, nil
+ 		}
+-		target.markUp()
+-		return resp, nil
+-	}
+-	if lastErr == nil {
+-		lastErr = errors.New("no upstream target available")
++
++		if ctx.Err() != nil {
++			return nil, err
++		}
++
++		target.markDown(time.Now(), t.cooldown)
++		lastErr = err
+ 	}
++
+ 	return nil, lastErr
+ }
+ 
+diff --git a/internal/proxy/proxy_test.go b/internal/proxy/proxy_test.go
+index d62e738..94bed2b 100644
+--- a/internal/proxy/proxy_test.go
++++ b/internal/proxy/proxy_test.go
+@@ -1256,6 +1256,8 @@ func TestPreserveHostOption(t *testing.T) {
+ }
+ 
+ func TestForwardAuthorizationOption(t *testing.T) {
++	const customHeader = "X-Access-Token"
++
+ 	upstream := newEchoUpstream("root")
+ 	defer upstream.Close()
+ 	verifier := &stubVerifier{identities: map[string]*auth.Identity{
+@@ -1268,9 +1270,10 @@ func TestForwardAuthorizationOption(t *testing.T) {
+ 	cfg := &config.Config{
+ 		HeaderAllowlist:           []string{"X-Allowed"},
+ 		HeaderAllowlistConfigured: true,
++		Token:                     config.TokenConfig{Header: customHeader},
+ 		Routes: []config.RouteConfig{
+ 			{Path: "/forward", Upstream: upstream.server.URL, ForwardAuthorization: true, HeaderAllowlist: []string{"X-Allowed"}},
+-			{Path: "/public-forward", Upstream: upstream.server.URL, Auth: boolPtr(false), ForwardAuthorization: true},
++			{Path: "/public-forward", Upstream: upstream.server.URL, Auth: boolPtr(false), ForwardAuthorization: true, HeaderAllowlist: []string{"X-Allowed", customHeader}},
+ 			{Path: "/default", Upstream: upstream.server.URL},
+ 		},
+ 	}
+@@ -1306,6 +1309,33 @@ func TestForwardAuthorizationOption(t *testing.T) {
+ 		t.Fatalf("identity headers not injected: %v", echo.Headers)
+ 	}
+ 
++	rec = doProxyRequest(t, h, http.MethodGet, "/forward", map[string]string{customHeader: "valid-token"})
++	if rec.Code != http.StatusOK {
++		t.Fatalf("custom header forward status=%d body=%s", rec.Code, rec.Body.String())
++	}
++
++	echo = upstreamEcho{}
++	if err := json.Unmarshal(rec.Body.Bytes(), &echo); err != nil {
++		t.Fatal(err)
++	}
++
++	if got := echo.Headers.Get(customHeader); got != "valid-token" {
++		t.Fatalf("forwarded custom header = %q, want valid-token", got)
++	}
++	if echo.Headers.Get("Authorization") != "" {
++		t.Fatal("unexpected Authorization header upstream")
++	}
++
++	if echo.Headers.Get("X-Gorp-Subject") != "lochan" {
++		t.Fatal("identity headers missing for custom credential")
++	}
++
++	calls := upstream.calls.Load()
++	rec = doProxyRequest(t, h, http.MethodGet, "/forward", map[string]string{customHeader: "invalid-token"})
++	if rec.Code != http.StatusUnauthorized || upstream.calls.Load() != calls {
++		t.Fatalf("invalid custom token status=%d, upstream calls=%d", rec.Code, upstream.calls.Load()-calls)
++	}
++
+ 	// Default route keeps stripping Authorization.
+ 	rec = doProxyRequest(t, h, http.MethodGet, "/default", map[string]string{"Authorization": "Bearer valid-token"})
+ 	if rec.Code != http.StatusOK {
+@@ -1344,16 +1374,22 @@ func TestForwardAuthorizationOption(t *testing.T) {
+ 			t.Fatalf("public route should not inject identity header %s", k)
+ 		}
+ 	}
+-	rec = doProxyRequest(t, h, http.MethodGet, "/public-forward", nil)
++
++	rec = doProxyRequest(t, h, http.MethodGet, "/public-forward", map[string]string{customHeader: "valid-token"})
+ 	if rec.Code != http.StatusOK {
+-		t.Fatalf("public forward without auth status=%d", rec.Code)
++		t.Fatalf("public forward with custom header status=%d", rec.Code)
+ 	}
++
+ 	echo = upstreamEcho{}
+ 	if err := json.Unmarshal(rec.Body.Bytes(), &echo); err != nil {
+ 		t.Fatal(err)
+ 	}
++
+ 	if echo.Headers.Get("Authorization") != "" {
+-		t.Fatalf("unexpected Authorization when client sent none")
++		t.Fatal("unexpected Authorization header on public route")
++	}
++	if echo.Headers.Get(customHeader) != "" {
++		t.Fatal("custom token header reached the upstream on a public route")
+ 	}
+ }
+ 
+@@ -2453,6 +2489,77 @@ func TestRouteHealthSnapshot(t *testing.T) {
+ 	}
+ }
+ 
++type roundTripFunc func(*http.Request) (*http.Response, error)
++
++func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
++	return f(r)
++}
++
++func TestRouteTransportCancellation(t *testing.T) {
++	const upstream = "http://upstream.example"
++	tests := []struct {
++		name         string
++		upstreams    []string
++		retries      int
++		probe        bool
++		cancelBefore bool
++		wantAttempts int
++	}{
++		{name: "single upstream", upstreams: []string{upstream}, wantAttempts: 1},
++		{name: "retries", upstreams: []string{upstream, "http://other.example"}, retries: 1, wantAttempts: 1},
++		{name: "probe", upstreams: []string{upstream}, probe: true, wantAttempts: 1},
++		{name: "canceled before probe", upstreams: []string{upstream}, probe: true, cancelBefore: true},
++	}
++
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			rt, err := newRouteTransport("/", config.RouteConfig{Upstreams: tc.upstreams, Retries: tc.retries}, nil, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++
++			var downUntil int64
++			if tc.probe {
++				downUntil = time.Now().Add(time.Hour).UnixNano()
++				rt.targets[0].downUntil.Store(downUntil)
++			}
++
++			ctx, cancel := context.WithCancel(context.Background())
++			defer cancel()
++
++			attempts := 0
++			rt.base.RegisterProtocol("http", roundTripFunc(func(r *http.Request) (*http.Response, error) {
++				attempts++
++				cancel()
++				return nil, r.Context().Err()
++			}))
++
++			if tc.cancelBefore {
++				cancel()
++			}
++
++			req := httptest.NewRequestWithContext(ctx, http.MethodGet, upstream, nil)
++			if _, err := rt.RoundTrip(req); !errors.Is(err, context.Canceled) {
++				t.Fatalf("RoundTrip error = %v, want context.Canceled", err)
++			}
++
++			if attempts != tc.wantAttempts {
++				t.Errorf("upstream attempts = %d, want %d", attempts, tc.wantAttempts)
++			}
++
++			if tc.cancelBefore && rt.lastProbeNano.Load() != 0 {
++				t.Error("canceled request used a probe slot")
++			}
++
++			for _, target := range rt.targets {
++				if got := target.downUntil.Load(); got != downUntil {
++					t.Errorf("upstream %s downUntil = %d, want %d", target.url, got, downUntil)
++				}
++			}
++		})
++	}
++}
++
+ func TestHalfOpenProbeGateConcurrent(t *testing.T) {
+ 	gate := make(chan struct{})
+ 	var releaseOnce sync.Once

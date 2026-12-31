@@ -204,6 +204,15 @@ node_exporter:
         - LICENSE
         - NOTICE
 
+oauth2-proxy:
+  source: oauth2-proxy/oauth2-proxy
+  builder: go
+  packages:
+    oauth2-proxy:
+      main: .
+      ldflags:
+        - -X=github.com/oauth2-proxy/oauth2-proxy/v7/pkg/version.VERSION={{ .Version }}
+
 openldap:
   container:
     base: freebsd:14-runtime

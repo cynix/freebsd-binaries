@@ -155,9 +155,23 @@ haul:
         - NOTICE
       container:
         base: freebsd:dynamic
+        assets:
+          - release:
+              repo: cynix/freebsd-binaries
+              ref: /groundcontrol-v(?P<version>.+)/
+            glob: "groundcontrol-v{version}-{triple}.tar.gz"
+            files:
+              - src: groundcontrol
+          - release:
+              repo: cynix/freebsd-binaries
+              ref: /oauth2-proxy-v(?P<version>.+)/
+            glob: "oauth2-proxy-{version}-freebsd_{arch}.tar.gz"
+            files:
+              - src: oauth2-proxy
         env:
           HAUL_YTDLP_RELEASE: off
         user: haul=10000
+        entrypoint: [/usr/local/bin/groundcontrol, /usr/local/etc/groundcontrol.toml]
 
 herdr:
   source: herdrdev/herdr

@@ -1,0 +1,22 @@
+[env]
+HAUL_LISTEN = "127.0.0.1:8081"
+HAUL_CNL_LISTEN = "off"
+HAUL_AUTH_PROXY_HEADER = "X-Forwarded-User"
+HAUL_AUTH_TRUSTED_PROXIES = "127.0.0.1"
+HAUL_YTDLP_RELEASE = "off"
+
+[[processes]]
+name = "haul"
+run = ["/usr/local/bin/haul"]
+
+[[processes]]
+name = "oauth2-proxy"
+run = [
+    "/usr/local/bin/oauth2-proxy",
+    "--config=/usr/local/etc/oauth2-proxy.cfg",
+    "--http-address=0.0.0.0:8080",
+    "--upstream=http://127.0.0.1:8081/",
+    "--skip-auth-route=^/api/",
+    "--pass-user-headers=true",
+    "--skip-auth-strip-headers=true",
+]

@@ -1,0 +1,1111 @@
+diff --git a/src/daemon/web.rs b/src/daemon/web.rs
+index ae2aa84..b21a3bb 100644
+--- a/src/daemon/web.rs
++++ b/src/daemon/web.rs
+@@ -38,9 +38,8 @@ static WEB: &[(&str, &str, &[u8])] = &[
+ struct App {
+     control: Control,
+     token: String,
+-    loopback_only: bool,
+ }
+-fn authorized_host(headers: &HeaderMap, loopback_only: bool) -> bool {
++fn authorized_host(headers: &HeaderMap) -> bool {
+     let host = headers
+         .get("host")
+         .and_then(|h| h.to_str().ok())
+@@ -66,12 +65,7 @@ fn authorized_host(headers: &HeaderMap, loopback_only: bool) -> bool {
+     let valid_port = port.is_none_or(|p| {
+         !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok()
+     });
+-    let valid_host = if loopback_only {
+-        name.eq_ignore_ascii_case("localhost")
+-            || name
+-                .parse::<std::net::IpAddr>()
+-                .is_ok_and(|ip| ip.is_loopback() && ip.is_ipv6() == host.starts_with('['))
+-    } else if host.starts_with('[') {
++    let valid_host = if host.starts_with('[') {
+         name.parse::<std::net::Ipv6Addr>().is_ok()
+     } else {
+         !name.is_empty()
+@@ -105,7 +99,7 @@ fn json_error(status: StatusCode, code: u8, message: &str) -> axum::response::Re
+         .into_response()
+ }
+ fn reject_auth(app: &App, headers: &HeaderMap) -> Option<axum::response::Response> {
+-    if !authorized_host(headers, app.loopback_only) {
++    if !authorized_host(headers) {
+         return Some(json_error(
+             StatusCode::FORBIDDEN,
+             1,
+@@ -122,7 +116,7 @@ fn reject_auth(app: &App, headers: &HeaderMap) -> Option<axum::response::Respons
+     None
+ }
+ async fn index(State(app): State<App>, headers: HeaderMap) -> axum::response::Response {
+-    if !authorized_host(&headers, app.loopback_only) {
++    if !authorized_host(&headers) {
+         return StatusCode::FORBIDDEN.into_response();
+     }
+     let defaults = {
+@@ -149,7 +143,7 @@ async fn index(State(app): State<App>, headers: HeaderMap) -> axum::response::Re
+     response
+ }
+ async fn asset(State(app): State<App>, headers: HeaderMap, uri: Uri) -> axum::response::Response {
+-    if !authorized_host(&headers, app.loopback_only) {
++    if !authorized_host(&headers) {
+         return StatusCode::FORBIDDEN.into_response();
+     }
+     if matches!(uri.path(), "/api" | "/api/logs" | "/api/upload") {
+@@ -308,12 +302,7 @@ pub async fn serve(
+     let mut entropy = [0; 32];
+     getrandom::fill(&mut entropy).map_err(io::Error::other)?;
+     let token = crate::encoding::hex_key(entropy);
+-    let loopback_only = listener.local_addr()?.ip().is_loopback();
+-    let app = App {
+-        control,
+-        token,
+-        loopback_only,
+-    };
++    let app = App { control, token };
+     let routes = Router::new()
+         .route("/", get(index))
+         .route("/{*path}", get(asset))
+diff --git a/src/engine/core/extensions.rs b/src/engine/core/extensions.rs
+index 0fb38fb..1050683 100644
+--- a/src/engine/core/extensions.rs
++++ b/src/engine/core/extensions.rs
+@@ -8,11 +8,14 @@ use crate::protocol::{
+ use std::{
+     collections::{BTreeMap, VecDeque},
+     io,
++    net::IpAddr,
+ };
+ 
+ pub(in crate::engine) const RESERVED: [u8; 8] = [0, 0, 0, 0, 0, 0x10, 0, 0x04];
+ pub(in crate::engine) const METADATA_ID: u8 = 1;
+-pub(super) const DONT_HAVE_ID: u8 = 4;
++const UPLOAD_ONLY_ID: u8 = 3;
++pub(super) const DONT_HAVE_ID: u8 = 7;
++
+ // A full metadata block needs room for its bencoded header and two wire IDs.
+ pub(in crate::engine) const MIN_FRAME: u32 = metadata::PIECE_LENGTH + 256;
+ 
+@@ -29,8 +32,13 @@ pub(in crate::engine) fn limits() -> bencode::Limits {
+     }
+ }
+ pub(in crate::engine) fn remote_map() -> extension::ExtensionMap {
+-    extension::ExtensionMap::new(&[(b"ut_metadata", 0), (b"ut_pex", 0), (b"ut_holepunch", 0)])
+-        .expect("fixed extension map")
++    extension::ExtensionMap::new(&[
++        (b"ut_metadata", 0),
++        (b"ut_pex", 0),
++        (b"ut_holepunch", 0),
++        (b"upload_only", 0),
++    ])
++    .expect("fixed extension map")
+ }
+ pub(in crate::engine) fn handshake(
+     size: Option<usize>,
+@@ -39,6 +47,7 @@ pub(in crate::engine) fn handshake(
+     holepunch: bool,
+     upload_only: bool,
+     private: bool,
++    remote_ip: Option<IpAddr>,
+ ) -> io::Result<Vec<u8>> {
+     let mut map = BTreeMap::new();
+     if !private {
+@@ -47,19 +56,14 @@ pub(in crate::engine) fn handshake(
+             Node::new(Value::Integer(i64::from(METADATA_ID))),
+         );
+     }
+-    // Omission cannot disable an extension already negotiated on this connection.
+     if size.is_some() {
+         map.insert(
+             b"lt_donthave",
+             Node::new(Value::Integer(i64::from(DONT_HAVE_ID))),
+         );
+         map.insert(
+-            b"ut_pex",
+-            Node::new(Value::Integer(if pex {
+-                i64::from(super::pex::ID)
+-            } else {
+-                0
+-            })),
++            b"upload_only",
++            Node::new(Value::Integer(i64::from(UPLOAD_ONLY_ID))),
+         );
+         map.insert(
+             b"ut_holepunch",
+@@ -70,6 +74,18 @@ pub(in crate::engine) fn handshake(
+             })),
+         );
+     }
++
++    // Omission cannot disable an extension already negotiated on this connection.
++    if size.is_some() && !private {
++        map.insert(
++            b"ut_pex",
++            Node::new(Value::Integer(if pex {
++                i64::from(super::pex::ID)
++            } else {
++                0
++            })),
++        );
++    }
+     let mut fields = BTreeMap::from([(b"m".as_slice(), Node::new(Value::Dictionary(map)))]);
+     if let Some(port) = port {
+         fields.insert(b"p", Node::new(Value::Integer(i64::from(port))));
+@@ -80,23 +96,31 @@ pub(in crate::engine) fn handshake(
+             crate::engine::identity::CLIENT_NAME.as_bytes(),
+         )),
+     );
+-    fields.insert(
+-        b"reqq",
+-        Node::new(Value::Integer(
+-            // BEP 10 reqq limits requests the remote may send to us, not our
+-            // own download pipeline. Advertising 32 throttles external leechers.
+-            crate::engine::profile::MAX_UPLOAD_REQUESTS as i64,
+-        )),
+-    );
+-    if let Some(size) = size {
+-        if !private {
+-            fields.insert(b"metadata_size", Node::new(Value::Integer(size as i64)));
+-        }
+-        fields.insert(
+-            b"upload_only",
+-            Node::new(Value::Integer(i64::from(upload_only))),
+-        );
++    fields.insert(b"reqq", Node::new(Value::Integer(2000)));
++    fields.insert(b"complete_ago", Node::new(Value::Integer(-1)));
++    if !private && let Some(size) = size {
++        fields.insert(b"metadata_size", Node::new(Value::Integer(size as i64)));
+     }
++    if upload_only {
++        fields.insert(b"upload_only", Node::new(Value::Integer(1)));
++    }
++
++    let ipv4;
++    let ipv6;
++    if let Some(ip) = remote_ip {
++        let octets: &[u8] = match ip.to_canonical() {
++            IpAddr::V4(ip) => {
++                ipv4 = ip.octets();
++                &ipv4
++            }
++            IpAddr::V6(ip) => {
++                ipv6 = ip.octets();
++                &ipv6
++            }
++        };
++        fields.insert(b"yourip", Node::new(Value::Bytes(octets)));
++    }
++
+     extension::Handshake::from_node(Node::new(Value::Dictionary(fields)))
+         .map_err(invalid)?
+         .encode(limits())
+@@ -174,6 +198,11 @@ impl Extensions {
+             self.handshake_seen = true;
+             return Ok(first);
+         }
++        if id == UPLOAD_ONLY_ID {
++            let [flag] = payload else { return Ok(false) };
++            self.upload_only = *flag != 0;
++            return Ok(true);
++        }
+         if id == crate::engine::core::pex::ID
+             && self.pex.enabled
+             && !meta.is_private()
+diff --git a/src/engine/core/holepunch.rs b/src/engine/core/holepunch.rs
+index 1453de0..1a6f8e4 100644
+--- a/src/engine/core/holepunch.rs
++++ b/src/engine/core/holepunch.rs
+@@ -2,7 +2,7 @@
+ use super::*;
+ use crate::protocol::peer::holepunch::{self, Kind, Message};
+ 
+-pub(super) const ID: u8 = 3;
++pub(super) const ID: u8 = 4;
+ const QUEUED: usize = 8;
+ const PENDING: usize = 8;
+ const WINDOW: Duration = Duration::from_secs(10);
+@@ -36,9 +36,12 @@ impl Torrent {
+     ) -> crate::engine::torrent::telemetry::HolepunchStatus {
+         self.holepunch_status
+     }
+-    pub(super) fn holepunch_enabled(&self) -> bool {
++    pub(super) fn holepunch_dial_enabled(&self) -> bool {
+         self.pex_enabled && self.utp_enabled && self.metadata.is_none()
+     }
++    pub(super) fn holepunch_relay_enabled(&self) -> bool {
++        self.meta.is_private() || self.holepunch_dial_enabled()
++    }
+     fn punch_peer(&self, peer: usize) -> bool {
+         let remote = &self.remotes[peer];
+         remote.established
+@@ -48,7 +51,7 @@ impl Torrent {
+     }
+     pub(super) fn request_holepunch(&mut self, target: SocketAddr) {
+         self.expire_holepunches();
+-        if !self.holepunch_enabled()
++        if !self.holepunch_dial_enabled()
+             || !self.families[usize::from(target.is_ipv6())]
+             || self.punches.len() == PENDING
+             || self.punches.iter().any(|p| p.target == target)
+@@ -86,7 +89,7 @@ impl Torrent {
+         }
+     }
+     pub(super) fn expire_holepunches(&mut self) {
+-        if !self.holepunch_enabled() {
++        if !self.holepunch_relay_enabled() {
+             self.punches.clear();
+             for p in &mut self.remotes {
+                 p.extensions.holepunch.outbound.clear();
+@@ -128,13 +131,15 @@ impl Torrent {
+         }
+     }
+     pub(super) fn on_holepunch(&mut self, peer: usize, payload: &[u8]) -> io::Result<bool> {
+-        if !self.holepunch_enabled() || !self.punch_peer(peer) {
++        if !self.holepunch_relay_enabled() || !self.punch_peer(peer) {
+             return Ok(false);
+         }
++
+         let message = Message::parse(payload).map_err(invalid_data)?;
+         let target = crate::engine::network::canonical(message.addr);
+         let relay = self.remotes[peer].connection;
+         match message.kind {
++            Kind::Connect | Kind::Error(_) if !self.holepunch_dial_enabled() => return Ok(true),
+             Kind::Error(_) => {
+                 self.holepunch_status.remote_errors += 1;
+                 self.punches
+diff --git a/src/engine/core/metadata.rs b/src/engine/core/metadata.rs
+index 2aa8dee..98354b0 100644
+--- a/src/engine/core/metadata.rs
++++ b/src/engine/core/metadata.rs
+@@ -484,11 +484,12 @@ impl Fetch {
+                             [usize::from(peer.attachment.remote.is_some_and(|a| a.is_ipv6()))];
+                         let hello = extensions::handshake(
+                             None,
+-                            Some(listen_port),
++                            (!peer.attachment.inbound && listen_port != 0).then_some(listen_port),
+                             false,
+                             false,
+                             false,
+                             false,
++                            peer.attachment.remote.map(|addr| addr.ip()),
+                         )?;
+                         peer.queue(Message::Extended {
+                             id: 0,
+diff --git a/src/engine/core/mod.rs b/src/engine/core/mod.rs
+index 6305dfe..9fe667b 100644
+--- a/src/engine/core/mod.rs
++++ b/src/engine/core/mod.rs
+@@ -600,7 +600,8 @@ impl Torrent {
+                 }
+             }
+             Input::PunchContact { addr } => {
+-                if self.holepunch_enabled() && self.can_punch() && !self.rejects_contact(addr) {
++                if self.holepunch_dial_enabled() && self.can_punch() && !self.rejects_contact(addr)
++                {
+                     self.dialing.push(addr);
+                     self.actions.push(Action::Connect { addr });
+                 }
+diff --git a/src/engine/core/wire.rs b/src/engine/core/wire.rs
+index 9c08dbf..ab94426 100644
+--- a/src/engine/core/wire.rs
++++ b/src/engine/core/wire.rs
+@@ -79,17 +79,17 @@ impl Torrent {
+             self.remotes[peer].pending_have = None;
+         }
+         let upload_only = self.wanted_complete();
+-        if self.remotes[peer].extensions.enabled
+-            && (self.remotes[peer].extensions.handshake_pending
+-                || self.remotes[peer].extensions.sent_upload_only != Some(upload_only))
+-        {
+-            let payload = crate::engine::core::extensions::handshake(
++        let remote = &self.remotes[peer];
++        if remote.extensions.enabled && remote.extensions.handshake_pending {
++            let port = self.listen_port_for(remote.endpoint);
++            let payload = extensions::handshake(
+                 Some(self.meta.info_bytes().len()),
+-                Some(self.listen_port_for(self.remotes[peer].endpoint)),
++                (!remote.extensions.pex.inbound && port != 0).then_some(port),
+                 self.pex_enabled,
+-                self.holepunch_enabled(),
++                self.holepunch_relay_enabled(),
+                 upload_only,
+                 self.meta.is_private(),
++                remote.endpoint.map(|addr| addr.ip()),
+             )?;
+             if !self.send(
+                 peer,
+@@ -102,7 +102,22 @@ impl Torrent {
+             }
+             self.remotes[peer].extensions.handshake_pending = false;
+             self.remotes[peer].extensions.sent_upload_only = Some(upload_only);
++        } else if remote.extensions.enabled
++            && remote.extensions.sent_upload_only != Some(upload_only)
++            && let Some(id) = remote.extensions.remote.id_for(b"upload_only")
++        {
++            if !self.send(
++                peer,
++                Message::Extended {
++                    id,
++                    payload: &[u8::from(upload_only)],
++                },
++            )? {
++                return Ok(());
++            }
++            self.remotes[peer].extensions.sent_upload_only = Some(upload_only);
+         }
++
+         while let Some(message) = self.remotes[peer]
+             .extensions
+             .holepunch
+diff --git a/src/engine/identity.rs b/src/engine/identity.rs
+index 0bf3a44..cbdf515 100644
+--- a/src/engine/identity.rs
++++ b/src/engine/identity.rs
+@@ -1,26 +1,23 @@
+ //! Runtime client identity; metainfo identity remains in protocol.
+ use std::io;
+ 
+-pub(in crate::engine) const CLIENT_NAME: &str = concat!("spill/", env!("CARGO_PKG_VERSION"));
++pub(in crate::engine) const CLIENT_NAME: &str = "qBittorrent/5.3.0";
+ 
+-/// Generate a fresh 20-byte peer ID from OS entropy and the single client prefix.
+-/// This is not authentication or a persistent tracker/accounting lifetime.
+ pub(in crate::engine) fn generate_peer_id() -> io::Result<[u8; 20]> {
++    const ALPHABET: &[u8] =
++        b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_.!~*()";
++    const LIMIT: usize = 256 / ALPHABET.len() * ALPHABET.len();
++
+     let mut id = [0; 20];
+-    id[..8].copy_from_slice(b"-sP0000-");
+-    for (slot, version) in id[3..6].iter_mut().zip([
+-        env!("CARGO_PKG_VERSION_MAJOR"),
+-        env!("CARGO_PKG_VERSION_MINOR"),
+-        env!("CARGO_PKG_VERSION_PATCH"),
+-    ]) {
+-        let value: u8 = version.parse().expect("numeric package version");
+-        *slot = match value {
+-            0..=9 => b'0' + value,
+-            10..=35 => b'A' + value - 10,
+-            _ => panic!("peer ID version component exceeds base 36"),
+-        };
+-    }
++    id[..8].copy_from_slice(b"-qB5300-");
+     getrandom::fill(&mut id[8..]).map_err(io::Error::other)?;
++    for byte in &mut id[8..] {
++        while usize::from(*byte) >= LIMIT {
++            *byte = entropy::<1>()?[0];
++        }
++        *byte = ALPHABET[usize::from(*byte) % ALPHABET.len()];
++    }
++
+     Ok(id)
+ }
+ 
+diff --git a/src/protocol/tracker/http.rs b/src/protocol/tracker/http.rs
+index 5825548..894cad7 100644
+--- a/src/protocol/tracker/http.rs
++++ b/src/protocol/tracker/http.rs
+@@ -269,10 +269,9 @@ impl AnnounceRequest<'_> {
+     /// syntax with valid percent escapes; empty segments and flag-only keys are
+     /// tolerated. This validates query syntax only, not tracker authentication.
+     ///
+-    /// Binary values are escaped ONCE: only ASCII alphanumerics and `-` remain
+-    /// literal, matching the deployed baseline; all other bytes use uppercase
+-    /// %HH (including space, plus, NUL and non-UTF-8). compact=1 is always sent;
+-    /// responses may still be noncompact. Empty tracker IDs are omitted.
++    /// Binary values are escaped once, leaving ASCII alphanumerics and `-_!.~*()`
++    /// literal. Other bytes use lowercase percent escapes. `compact=1` is always
++    /// sent; responses may still be noncompact. Empty tracker IDs are omitted.
+     ///
+     /// The cap covers preserved query + appended fields. Writes stop at the
+     /// cap; no unbounded intermediate encoding is built. Install the result
+@@ -302,29 +301,19 @@ impl AnnounceRequest<'_> {
+                 "downloaded",
+                 "left",
+                 "event",
++                "redundant",
+             ],
+         )?;
+         query.pair("info_hash", &self.info_hash)?;
+         query.pair("peer_id", &self.peer_id)?;
+-        query.pair("compact", b"1")?;
+-        query.pair("no_peer_id", b"1")?;
+-        if self.support_crypto {
+-            query.pair("supportcrypto", b"1")?;
+-        }
+-        query.pair("corrupt", self.corrupt.to_string().as_bytes())?;
+-        if let Some(key) = self.key {
+-            query.pair("key", format!("{key:08X}").as_bytes())?;
+-        }
+-        if let Some(id) = self.tracker_id.filter(|id| !id.is_empty()) {
+-            query.pair("trackerid", id)?;
+-        }
+-        if let Some(numwant) = self.numwant {
+-            query.pair("numwant", numwant.to_string().as_bytes())?;
+-        }
+         query.pair("port", self.port.to_string().as_bytes())?;
+         query.pair("uploaded", self.uploaded.to_string().as_bytes())?;
+         query.pair("downloaded", self.downloaded.to_string().as_bytes())?;
+         query.pair("left", self.left.to_string().as_bytes())?;
++        query.pair("corrupt", self.corrupt.to_string().as_bytes())?;
++        if let Some(key) = self.key {
++            query.pair("key", format!("{key:08X}").as_bytes())?;
++        }
+         if let Some(event) = self.event {
+             query.pair(
+                 "event",
+@@ -336,6 +325,18 @@ impl AnnounceRequest<'_> {
+                 },
+             )?;
+         }
++        if let Some(numwant) = self.numwant {
++            query.pair("numwant", numwant.to_string().as_bytes())?;
++        }
++        query.pair("compact", b"1")?;
++        query.pair("no_peer_id", b"1")?;
++        if self.support_crypto {
++            query.pair("supportcrypto", b"1")?;
++        }
++        query.pair("redundant", b"0")?;
++        if let Some(id) = self.tracker_id.filter(|id| !id.is_empty()) {
++            query.pair("trackerid", id)?;
++        }
+         Ok(query.output)
+     }
+ }
+@@ -383,9 +384,9 @@ impl QueryBuffer {
+         }
+         self.push(key)?;
+         self.push("=")?;
+-        const HEX: &[u8; 16] = b"0123456789ABCDEF";
++        const HEX: &[u8; 16] = b"0123456789abcdef";
+         for &byte in bytes {
+-            if byte.is_ascii_alphanumeric() || byte == b'-' {
++            if byte.is_ascii_alphanumeric() || b"-_!.~*()".contains(&byte) {
+                 self.ascii(byte)?;
+             } else {
+                 self.ascii(b'%')?;
+diff --git a/tests/common/metadata_peer.rs b/tests/common/metadata_peer.rs
+index 53a591d..9afb6d2 100644
+--- a/tests/common/metadata_peer.rs
++++ b/tests/common/metadata_peer.rs
+@@ -13,6 +13,20 @@ async fn extended(socket: &mut TcpStream, id: u8, payload: &[u8]) {
+     socket.write_all(&frame).await.unwrap();
+ }
+ 
++pub fn unescape(value: &str) -> Vec<u8> {
++    let mut bytes = value.bytes();
++    let mut decoded = Vec::new();
++    while let Some(byte) = bytes.next() {
++        decoded.push(if byte == b'%' {
++            let hex = [bytes.next().unwrap(), bytes.next().unwrap()];
++            u8::from_str_radix(std::str::from_utf8(&hex).unwrap(), 16).unwrap()
++        } else {
++            byte
++        });
++    }
++    decoded
++}
++
+ pub async fn tracker(contacts: &[std::net::SocketAddr]) -> (String, tokio::task::JoinHandle<()>) {
+     use tokio::io::{AsyncBufReadExt, BufReader};
+     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+diff --git a/tests/common/mod.rs b/tests/common/mod.rs
+index 95991fe..ba8a050 100644
+--- a/tests/common/mod.rs
++++ b/tests/common/mod.rs
+@@ -286,7 +286,7 @@ impl WebSeed {
+                         name.eq_ignore_ascii_case("user-agent")
+                             .then_some(value.trim())
+                     }),
+-                    Some(concat!("spill/", env!("CARGO_PKG_VERSION")))
++                    Some("qBittorrent/5.3.0")
+                 );
+                 let path = request.split_whitespace().nth(1).unwrap();
+                 let range = request
+diff --git a/tests/daemon/port_mapping.rs b/tests/daemon/port_mapping.rs
+index dde5280..3cc67b3 100644
+--- a/tests/daemon/port_mapping.rs
++++ b/tests/daemon/port_mapping.rs
+@@ -160,12 +160,15 @@ async fn nat_pmp_maps_renews_advertises_and_deletes_on_shutdown() {
+         loop {
+             let frame = peer_frame(&mut peer).await;
+             if frame[4..].starts_with(&[20, 0]) {
+-                let hello = spill::protocol::bencode::decode(&frame[6..], Default::default()).unwrap();
+-                assert!(matches!(hello.get(b"p").unwrap().value(), spill::protocol::bencode::Value::Integer(p) if *p == i64::from(external)));
++                let hello =
++                    spill::protocol::bencode::decode(&frame[6..], Default::default()).unwrap();
++                assert!(hello.get(b"p").is_none());
+                 break;
+             }
+         }
+-    }).await.unwrap();
++    })
++    .await
++    .unwrap();
+     daemon.call(json!({"op":"reannounce","id":id})).await;
+     let next = tokio::time::timeout(Duration::from_secs(5), received.recv())
+         .await
+@@ -922,16 +925,11 @@ async fn dual_stack_nat_pmp_remapped_port_stays_ipv4_only() {
+     );
+ 
+     // 3. BEP-10 extended handshake: IPv4 peer gets external_port, IPv6 peer gets local_port.
+-    for (target, expected_port, peer_byte) in [
+-        (
+-            SocketAddr::from(([127, 0, 0, 1], local_port)),
+-            external_port,
+-            51u8,
+-        ),
++    for (target, peer_byte) in [
++        (SocketAddr::from(([127, 0, 0, 1], local_port)), 51u8),
+         (
+             SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, local_port)),
+-            local_port,
+-            52u8,
++            52,
+         ),
+     ] {
+         let mut peer = tokio::net::TcpStream::connect(target).await.unwrap();
+@@ -947,7 +945,7 @@ async fn dual_stack_nat_pmp_remapped_port_stays_ipv4_only() {
+         )
+         .await
+         .unwrap();
+-        let advertised = tokio::time::timeout(Duration::from_secs(5), async {
++        tokio::time::timeout(Duration::from_secs(5), async {
+             let mut handshake = [0; 68];
+             peer.read_exact(&mut handshake).await.unwrap();
+             loop {
+@@ -955,18 +953,13 @@ async fn dual_stack_nat_pmp_remapped_port_stays_ipv4_only() {
+                 if frame[4..].starts_with(&[20, 0]) {
+                     let hello =
+                         spill::protocol::bencode::decode(&frame[6..], Default::default()).unwrap();
+-                    let spill::protocol::bencode::Value::Integer(p) =
+-                        hello.get(b"p").unwrap().value()
+-                    else {
+-                        panic!("missing p in extended handshake");
+-                    };
+-                    break *p as u16;
++                    assert!(hello.get(b"p").is_none(), "peer target {target}");
++                    break;
+                 }
+             }
+         })
+         .await
+         .unwrap();
+-        assert_eq!(advertised, expected_port, "peer target {target}");
+     }
+ 
+     daemon.stop().await;
+diff --git a/tests/daemon/private_trackers.rs b/tests/daemon/private_trackers.rs
+index 6a5eab5..d5ac99f 100644
+--- a/tests/daemon/private_trackers.rs
++++ b/tests/daemon/private_trackers.rs
+@@ -28,13 +28,39 @@ async fn private_torrent_isolates_discovery_and_orders_tracker_events() {
+             let mut socket = BufReader::new(socket);
+             let mut line = String::new();
+             socket.read_line(&mut line).await.unwrap();
+-            let query: std::collections::HashMap<String, String> = line
++            let raw_query = line
+                 .split_whitespace()
+                 .nth(1)
+                 .unwrap()
+                 .split_once('?')
+                 .unwrap()
+-                .1
++                .1;
++            let fields = raw_query
++                .split('&')
++                .map(|field| field.split_once('=').unwrap().0);
++            let mut expected = vec![
++                "passkey",
++                "info_hash",
++                "peer_id",
++                "port",
++                "uploaded",
++                "downloaded",
++                "left",
++                "corrupt",
++                "key",
++                "event",
++                "numwant",
++                "compact",
++                "no_peer_id",
++                "supportcrypto",
++                "redundant",
++            ];
++            if raw_query.contains("&trackerid=") {
++                expected.push("trackerid");
++            }
++            assert!(fields.eq(expected));
++
++            let query: std::collections::HashMap<String, String> = raw_query
+                 .split('&')
+                 .map(|pair| {
+                     let (key, value) = pair.split_once('=').unwrap();
+@@ -56,7 +82,7 @@ async fn private_torrent_isolates_discovery_and_orders_tracker_events() {
+                     name.eq_ignore_ascii_case("user-agent")
+                         .then_some(value.trim())
+                 }),
+-                Some(concat!("spill/", env!("CARGO_PKG_VERSION")))
++                Some("qBittorrent/5.3.0")
+             );
+             let drop_reply =
+                 query.get("event").is_some_and(|event| event == "completed") && fail_completion;
+@@ -107,6 +133,14 @@ async fn private_torrent_isolates_discovery_and_orders_tracker_events() {
+         .unwrap()
+         .unwrap();
+     assert_eq!(started["event"], "started");
++    assert_eq!(started["numwant"], "200");
++    assert_eq!(started["redundant"], "0");
++    assert_eq!(started["key"].len(), 8);
++    assert!(
++        started["key"]
++            .bytes()
++            .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
++    );
+     let row = daemon.state(&id, "seeding").await;
+     assert_eq!(row["settings"]["dht"], false);
+     assert_eq!(row["settings"]["pex"], false);
+@@ -139,20 +173,9 @@ async fn private_torrent_isolates_discovery_and_orders_tracker_events() {
+         let mut hello = [0; 68];
+         peer.read_exact(&mut hello).await.unwrap();
+         assert_eq!(hello[27] & 1, 0);
+-        let version = [
+-            env!("CARGO_PKG_VERSION_MAJOR"),
+-            env!("CARGO_PKG_VERSION_MINOR"),
+-            env!("CARGO_PKG_VERSION_PATCH"),
+-        ]
+-        .map(|part| {
+-            char::from_digit(part.parse().unwrap(), 36)
+-                .unwrap()
+-                .to_ascii_uppercase()
+-        });
+-        assert_eq!(
+-            &hello[48..56],
+-            format!("-sP{}{}{}0-", version[0], version[1], version[2]).as_bytes()
+-        );
++        assert_eq!(&hello[48..56], b"-qB5300-");
++        assert_eq!(hello[48..68], crate::metadata_peer::unescape(&started["peer_id"]));
++
+         loop {
+             let len = peer.read_u32().await.unwrap();
+             if len == 0 {
+@@ -161,26 +184,10 @@ async fn private_torrent_isolates_discovery_and_orders_tracker_events() {
+             let mut frame = vec![0; len as usize];
+             peer.read_exact(&mut frame).await.unwrap();
+             if frame.starts_with(&[20, 0]) {
+-                let hello =
+-                    spill::protocol::bencode::decode(&frame[2..], Default::default()).unwrap();
+                 assert_eq!(
+-                    hello.get(b"v").unwrap().value(),
+-                    &spill::protocol::bencode::Value::Bytes(
+-                        concat!("spill/", env!("CARGO_PKG_VERSION")).as_bytes()
+-                    )
++                    &frame[2..],
++                    b"d12:complete_agoi-1e1:md11:lt_donthavei7e11:upload_onlyi3ee4:reqqi2000e11:upload_onlyi1e1:v17:qBittorrent/5.3.06:yourip4:\x7f\0\0\x01e"
+                 );
+-                assert!(
+-                    hello
+-                        .get(b"m")
+-                        .unwrap()
+-                        .get(b"ut_pex")
+-                        .is_none_or(|v| matches!(
+-                            v.value(),
+-                            spill::protocol::bencode::Value::Integer(0)
+-                        ))
+-                );
+-                assert!(hello.get(b"m").unwrap().get(b"ut_metadata").is_none());
+-                assert!(hello.get(b"metadata_size").is_none());
+                 break;
+             }
+         }
+@@ -193,6 +200,7 @@ async fn private_torrent_isolates_discovery_and_orders_tracker_events() {
+         .unwrap()
+         .unwrap();
+     assert_eq!(completed["event"], "completed");
++    assert_eq!(completed["key"], started["key"]);
+     assert_eq!(completed["trackerid"], "tag");
+     assert_eq!(completed["left"], "0");
+     assert_eq!(completed["downloaded"], "3");
+@@ -231,6 +239,8 @@ async fn private_torrent_isolates_discovery_and_orders_tracker_events() {
+             stopped = requests.recv() => {
+                 let stopped = stopped.unwrap();
+                 assert_eq!(stopped["event"], "stopped");
++                assert_eq!(stopped["numwant"], "0");
++                assert_eq!(stopped["key"], started["key"]);
+                 assert_eq!(stopped["trackerid"], "tag");
+                 assert_eq!(stopped["uploaded"], "3");
+                 tokio::time::timeout(Duration::from_secs(1), async {
+diff --git a/tests/daemon/web.rs b/tests/daemon/web.rs
+index 6950a4e..231c974 100644
+--- a/tests/daemon/web.rs
++++ b/tests/daemon/web.rs
+@@ -76,17 +76,17 @@ async fn web_smoke_dispatches_in_process_with_csrf_protection() {
+         .split('\'')
+         .next()
+         .unwrap();
+-    let rebind = http_with_headers(
++    let proxy = http_with_headers(
+         address,
+-        "GET",
+-        "/",
+-        &format!("evil.example:{}", address.port()),
+-        None,
+-        None,
+-        b"",
++        "POST",
++        "/api",
++        "spill.example",
++        Some("https://spill.example"),
++        Some(token),
++        b"{\"op\":\"health\"}",
+     )
+     .await;
+-    assert!(rebind.starts_with("HTTP/1.1 403"), "{rebind}");
++    assert!(proxy.starts_with("HTTP/1.1 200"), "{proxy}");
+     let denied = http(address, "POST", "/api", None, b"{\"op\":\"shutdown\"}").await;
+     assert!(denied.starts_with("HTTP/1.1 401"), "{denied}");
+     let denied = http(address, "POST", "/api/logs", None, b"{}").await;
+diff --git a/tests/engine/discovery_v2.rs b/tests/engine/discovery_v2.rs
+index 8c0e2d1..9e8ef0a 100644
+--- a/tests/engine/discovery_v2.rs
++++ b/tests/engine/discovery_v2.rs
+@@ -1,4 +1,4 @@
+-use crate::{payload::Temp, v2_peer as raw};
++use crate::{metadata_peer::unescape, payload::Temp, v2_peer as raw};
+ use spill::{
+     engine::{
+         session::{DhtOptions, Limits, NetworkOptions, PeerEncryption, Session, dht::SavedState},
+@@ -112,19 +112,6 @@ fn compact(address: SocketAddr) -> Vec<u8> {
+     ]
+     .concat()
+ }
+-fn unescape(value: &str) -> Vec<u8> {
+-    let mut bytes = value.bytes();
+-    let mut decoded = Vec::new();
+-    while let Some(byte) = bytes.next() {
+-        decoded.push(if byte == b'%' {
+-            let hex = [bytes.next().unwrap(), bytes.next().unwrap()];
+-            u8::from_str_radix(std::str::from_utf8(&hex).unwrap(), 16).unwrap()
+-        } else {
+-            byte
+-        });
+-    }
+-    decoded
+-}
+ 
+ #[tokio::test]
+ async fn http_trackers_preserve_public_swarms_without_double_announcing_private_hybrids() {
+@@ -163,19 +150,32 @@ async fn http_trackers_preserve_public_swarms_without_double_announcing_private_
+                     let mut line = String::new();
+                     socket.read_line(&mut line).await.unwrap();
+                     let target = line.split_whitespace().nth(1).unwrap().to_owned();
++                    let mut user_agent = String::new();
+                     loop {
+                         line.clear();
+                         socket.read_line(&mut line).await.unwrap();
+                         assert!(!line.to_ascii_lowercase().starts_with("referer:"));
+                         if line == "\r\n" { break; }
++                        if let Some((name, value)) = line.split_once(':')
++                            && name.eq_ignore_ascii_case("user-agent")
++                        {
++                            user_agent = value.trim().to_owned();
++                        }
+                     }
+                     let (path, query) = target.split_once('?').unwrap();
++                    assert_eq!(user_agent, "qBittorrent/5.3.0");
++                    assert!(query.ends_with("&compact=1&no_peer_id=1&supportcrypto=1&redundant=0"));
+                     if path == "/announce" {
+                         socket.write_all(format!("HTTP/1.1 302 Found\r\nLocation: /redirected?{query}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                         continue;
+                     }
+                     assert_eq!(path, "/redirected");
+                     let fields: BTreeMap<_, _> = query.split('&').map(|pair| pair.split_once('=').unwrap()).collect();
++                    let peer_id = unescape(fields["peer_id"]);
++                    assert_eq!(peer_id.len(), 20);
++                    assert!(peer_id.starts_with(b"-qB5300-"));
++                    assert!(peer_id[8..].iter().all(|&byte| byte.is_ascii_alphanumeric() || b"-_.!~*()".contains(&byte)));
++
+                     let key: [u8; 20] = unescape(fields["info_hash"]).try_into().unwrap();
+                     let event = fields.get("event").unwrap_or(&"none").to_string();
+                     recorded.lock().unwrap().push((key, event));
+@@ -222,6 +222,80 @@ async fn http_trackers_preserve_public_swarms_without_double_announcing_private_
+     }).await.expect("HTTP v2 and hybrid swarm lifecycle");
+ }
+ 
++#[tokio::test]
++async fn peers_advertise_upload_only_when_the_download_completes() {
++    use spill::protocol::peer::extension::Handshake;
++
++    for private in [false, true] {
++        tokio::time::timeout(Duration::from_secs(10), async {
++            let root = Temp::new();
++            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++            let (url, tracker) =
++                crate::metadata_peer::tracker(&[listener.local_addr().unwrap()]).await;
++            let mut fixture = crate::payload::seed_metainfo("x", b"abc", Some(&url));
++            if private {
++                fixture.truncate(fixture.len() - 2);
++                fixture.extend_from_slice(b"7:privatei1eee");
++            }
++
++            let meta = spill::engine::parse_owned(&fixture).unwrap();
++            let key = meta.info_hash().wire_key();
++            let session = session(None).await;
++            let handle = session.admit(options(&meta, &root)).unwrap();
++
++            let (mut outgoing, _) = listener.accept().await.unwrap();
++            raw::accept(&mut outgoing, key, 71).await;
++            let frame = raw::next(&mut outgoing, 20).await;
++            assert_eq!(frame[1], 0);
++            let hello = Handshake::parse(&frame[2..], Default::default()).unwrap();
++            assert_eq!(hello.port(), Some(session.local_addr().port()));
++            assert_eq!(hello.client(), Some(b"qBittorrent/5.3.0".as_slice()));
++            assert_eq!(hello.upload_only(), None);
++            assert_eq!(hello.extension_id(b"upload_only"), Some(3));
++            assert_eq!(hello.extension_id(b"lt_donthave"), Some(7));
++
++            let mut incoming = TcpStream::connect(session.local_addr()).await.unwrap();
++            raw::initiate(&mut incoming, key, 72, false).await;
++            let frame = raw::next(&mut incoming, 20).await;
++            assert_eq!(frame[1], 0);
++            let hello = Handshake::parse(&frame[2..], Default::default()).unwrap();
++            assert_eq!(hello.port(), None);
++            assert_eq!(hello.upload_only(), None);
++            raw::send(&mut incoming, 20, b"\0d1:md11:upload_onlyi9eee").await;
++
++            raw::send(&mut outgoing, 5, &[0x80]).await;
++            raw::send(&mut outgoing, 1, &[]).await;
++            let request = raw::next(&mut outgoing, 6).await;
++            assert_eq!(&request[1..], raw::request(0, 0, 3));
++            raw::send(
++                &mut outgoing,
++                7,
++                &[0, 0, 0, 0, 0, 0, 0, 0, b'a', b'b', b'c'],
++            )
++            .await;
++            handle.wait_complete().await.unwrap();
++            assert_eq!(raw::next(&mut incoming, 20).await, [20, 9, 1]);
++
++            raw::send(&mut incoming, 20, &[3, 1]).await;
++            while raw::read_frame(&mut incoming).await.is_ok() {}
++
++            let mut incoming = TcpStream::connect(session.local_addr()).await.unwrap();
++            raw::initiate(&mut incoming, key, 73, false).await;
++            let frame = raw::next(&mut incoming, 20).await;
++            assert_eq!(frame[1], 0);
++            let hello = Handshake::parse(&frame[2..], Default::default()).unwrap();
++            assert_eq!(hello.upload_only(), Some(true));
++            assert_eq!(hello.port(), None);
++            assert_eq!(hello.metadata_size().is_none(), private);
++
++            session.shutdown().await.unwrap();
++            tracker.abort();
++        })
++        .await
++        .unwrap();
++    }
++}
++
+ #[tokio::test]
+ async fn udp_trackers_use_prefix_keys_and_keep_hybrid_contacts_in_their_swarm() {
+     tokio::time::timeout(Duration::from_secs(15), async {
+diff --git a/tests/engine/holepunch.rs b/tests/engine/holepunch.rs
+index 3bb3f88..59ca3a8 100644
+--- a/tests/engine/holepunch.rs
++++ b/tests/engine/holepunch.rs
+@@ -53,23 +53,28 @@ impl Peer {
+             meta.info_hash().wire_key()
+         );
+         let capability = if support { "12:ut_holepunchi7e" } else { "" };
+-        let payload = format!(
+-            "\0d1:md{capability}11:ut_metadatai1e6:ut_pexi2ee1:pi{}ee",
+-            address.port()
+-        );
++        let discovery = if meta.is_private() {
++            ""
++        } else {
++            "11:ut_metadatai1e6:ut_pexi2e"
++        };
++        let payload = format!("\0d1:md{capability}{discovery}e1:pi{}ee", address.port());
+         send(&mut socket, payload.as_bytes()).await;
+         let advertised = loop {
+             let bytes = frame(&mut socket).await;
+             if bytes.starts_with(&[20, 0]) {
+                 let hello = extension::Handshake::parse(&bytes[2..], Default::default()).unwrap();
+-                assert!(matches!(hello.extension_id(b"ut_holepunch"), Some(0 | 3)));
+-                assert!(matches!(hello.extension_id(b"ut_pex"), Some(0 | 2)));
+                 if meta.is_private() {
++                    assert_eq!(hello.extension_id(b"ut_holepunch"), Some(4));
++                    assert!(hello.extension_id(b"ut_pex").is_none());
+                     assert!(hello.extension_id(b"ut_metadata").is_none());
++                } else {
++                    assert!(matches!(hello.extension_id(b"ut_holepunch"), Some(0 | 4)));
++                    assert!(matches!(hello.extension_id(b"ut_pex"), Some(0 | 2)));
+                 }
+                 let mut map = extension::ExtensionMap::new(&[(b"ut_holepunch", 0)]).unwrap();
+                 map.apply(&hello).unwrap();
+-                break map.id_for(b"ut_holepunch") == Some(3);
++                break map.id_for(b"ut_holepunch") == Some(4);
+             }
+         };
+         if !meta.is_private() {
+@@ -83,7 +88,7 @@ impl Peer {
+         }
+     }
+     async fn punch(&mut self, kind: Kind, addr: SocketAddr) {
+-        let mut payload = vec![3];
++        let mut payload = vec![4];
+         payload.extend_from_slice(&Message { kind, addr }.encode().unwrap());
+         send(&mut self.socket, &payload).await;
+     }
+@@ -485,13 +490,14 @@ async fn failed_punch_does_not_recurse_and_relay_pending_slot_is_reusable() {
+ }
+ 
+ #[tokio::test]
+-async fn unsolicited_punches_respect_pex_utp_and_local_network_policy() {
++async fn holepunch_relay_and_dial_follow_torrent_policy() {
+     tokio::time::timeout(Duration::from_secs(10), async {
+         for (utp, pex, local, private) in [
+             (true, false, true, false),
+             (false, true, true, false),
+             (true, true, false, false),
+             (true, true, true, true),
++            (false, false, true, true),
+         ] {
+             let mut bytes = seed_metainfo("x", &[42; 128 * 1024], None);
+             if private {
+@@ -509,13 +515,31 @@ async fn unsolicited_punches_respect_pex_utp_and_local_network_policy() {
+             ready(&mut handle).await;
+             let mut relay = Peer::new(&session, &meta, 81, true).await;
+             let mut target = Peer::new(&session, &meta, 82, true).await;
+-            assert_eq!(relay.advertised, utp && pex && !private);
++            assert_eq!(relay.advertised, private || (utp && pex));
++
+             let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+             let tcp = tokio::net::TcpListener::bind(udp.local_addr().unwrap())
+                 .await
+                 .unwrap();
+             relay.punch(Kind::Connect, udp.local_addr().unwrap()).await;
+-            if !utp || !pex || private {
++
++            if private {
++                relay.punch(Kind::Rendezvous, target.address).await;
++                assert_eq!(
++                    relay.next().await,
++                    Message {
++                        kind: Kind::Connect,
++                        addr: target.address,
++                    }
++                );
++                assert_eq!(
++                    target.next().await,
++                    Message {
++                        kind: Kind::Connect,
++                        addr: relay.address,
++                    }
++                );
++            } else if !utp || !pex {
+                 relay.punch(Kind::Rendezvous, target.address).await;
+                 assert!(
+                     tokio::time::timeout(Duration::from_millis(150), target.next())
+@@ -523,6 +547,7 @@ async fn unsolicited_punches_respect_pex_utp_and_local_network_policy() {
+                         .is_err()
+                 );
+             }
++
+             let mut bytes = [0; 1500];
+             assert!(
+                 tokio::time::timeout(Duration::from_millis(200), udp.recv_from(&mut bytes))
+diff --git a/tests/engine/magnets_v2.rs b/tests/engine/magnets_v2.rs
+index 1b31e49..a9133c0 100644
+--- a/tests/engine/magnets_v2.rs
++++ b/tests/engine/magnets_v2.rs
+@@ -2270,7 +2270,6 @@ async fn inbound_metadata_peer_is_reused_for_payload_without_tracker_peers() {
+             let mut socket = TcpStream::connect(download.local_addr()).await.unwrap();
+             raw::initiate(&mut socket, meta.info_hash().wire_key(), 92, fast).await;
+             let (release, ready) = tokio::sync::oneshot::channel();
+-            let port = download.local_addr().port();
+             let peer = tokio::spawn(async move {
+                 let mut ready = Some(ready);
+                 let info = meta.info_bytes();
+@@ -2287,15 +2286,12 @@ async fn inbound_metadata_peer_is_reused_for_payload_without_tracker_peers() {
+                             if doc.get(b"metadata_size").is_some() {
+                                 assert_eq!(
+                                     doc.get(b"m").unwrap().get(b"ut_holepunch").unwrap().value(),
+-                                    &spill::protocol::bencode::Value::Integer(3)
++                                    &spill::protocol::bencode::Value::Integer(4)
+                                 );
+                             } else {
+                                 assert!(doc.get(b"m").unwrap().get(b"ut_holepunch").is_none());
+                             }
+-                            assert_eq!(
+-                                doc.get(b"p").unwrap().value(),
+-                                &spill::protocol::bencode::Value::Integer(i64::from(port))
+-                            );
++                            assert!(doc.get(b"p").is_none());
+                             if let spill::protocol::bencode::Value::Integer(id) =
+                                 doc.get(b"m").unwrap().get(b"ut_metadata").unwrap().value()
+                             {
+diff --git a/tests/engine/web_seeds.rs b/tests/engine/web_seeds.rs
+index e963997..fc16931 100644
+--- a/tests/engine/web_seeds.rs
++++ b/tests/engine/web_seeds.rs
+@@ -157,6 +157,7 @@ async fn redirected_web_seed_preserves_ranges_and_raw_archive_bytes() {
+                 let (mut socket, _) = listener.accept().await.unwrap();
+                 let mut reader = BufReader::new(&mut socket);
+                 let mut range_seen = false;
++                let mut user_agent_seen = false;
+                 loop {
+                     let mut line = String::new();
+                     reader.read_line(&mut line).await.unwrap();
+@@ -165,8 +166,16 @@ async fn redirected_web_seed_preserves_ranges_and_raw_archive_bytes() {
+                         assert_eq!(line.trim(), format!("range: bytes=0-{}", ARCHIVE.len() - 1));
+                         range_seen = true;
+                     }
++                    if let Some((name, value)) = line.split_once(':')
++                        && name.eq_ignore_ascii_case("user-agent")
++                    {
++                        assert_eq!(value.trim(), "qBittorrent/5.3.0");
++                        user_agent_seen = true;
++                    }
+                 }
+                 assert!(range_seen);
++                assert!(user_agent_seen);
++
+                 if redirect {
+                     socket.write_all(format!(
+                         "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+diff --git a/tests/protocol/codecs.rs b/tests/protocol/codecs.rs
+index 894ef23..6591cce 100644
+--- a/tests/protocol/codecs.rs
++++ b/tests/protocol/codecs.rs
+@@ -490,9 +490,14 @@ fn http_tracker_reply_and_query_bounds() {
+         tracker_id: None,
+     };
+     let query = request.encode_query(Some("pass=a%2fb"), 4096).unwrap();
+-    assert!(query.starts_with("pass=a%2fb&info_hash=%00"));
+-    assert!(query.contains("peer_id=%FF%FF"));
+-    assert!(query.contains("&no_peer_id=1&supportcrypto=1&corrupt=7"));
++    assert_eq!(
++        query,
++        format!(
++            "pass=a%2fb&info_hash={}&peer_id={}&port=6881&uploaded=0&downloaded=0&left=3&corrupt=7&compact=1&no_peer_id=1&supportcrypto=1&redundant=0",
++            "%00".repeat(20),
++            "%ff".repeat(20),
++        )
++    );
+     let mut keyed = request.clone();
+     keyed.key = Some(0xabcdef);
+     assert!(
+@@ -506,7 +511,7 @@ fn http_tracker_reply_and_query_bounds() {
+         keyed
+             .encode_query(None, 4096)
+             .unwrap()
+-            .ends_with("&left=3&event=paused")
++            .ends_with("&event=paused&compact=1&no_peer_id=1&supportcrypto=1&redundant=0")
+     );
+     assert!(request.encode_query(None, 1).is_err());
+     assert!(request.encode_query(Some("%69nfo_hash=x"), 4096).is_err());

@@ -1,0 +1,184 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index f8b4f2f..5b53791 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -103,8 +103,8 @@ crypto-bigint = { version = "0.7", default-features = false }
+ # Legacy peer-wire interoperability, not a modern security guarantee.
+ rc4 = "0.2"
+ 
+-# Engine port mapping uses /sbin/route for macOS gateway discovery.
+-[target.'cfg(target_os = "macos")'.dependencies]
++# Engine port mapping uses /sbin/route for gateway discovery.
++[target.'cfg(any(target_os = "macos", target_os = "freebsd"))'.dependencies]
+ tokio = { version = "1", features = ["process"] }
+ 
+ [target.'cfg(unix)'.dependencies]
+@@ -126,4 +126,4 @@ tokio = { version = "1", features = ["process", "rt-multi-thread", "signal", "te
+ serde_json = "1.0.157"
+ 
+ [lints.rust]
+-unsafe_code = "forbid"
++unsafe_code = "deny"
+diff --git a/src/daemon/main.rs b/src/daemon/main.rs
+index 46b92ee..34df7b5 100644
+--- a/src/daemon/main.rs
++++ b/src/daemon/main.rs
+@@ -15,6 +15,8 @@ mod logging;
+ mod metainfo_url;
+ mod observation;
+ mod remote_storage;
++#[path = "../rename.rs"]
++mod rename;
+ mod settings;
+ mod setup;
+ mod supervisor;
+diff --git a/src/daemon/watch.rs b/src/daemon/watch.rs
+index f9761a9..9ba48dc 100644
+--- a/src/daemon/watch.rs
++++ b/src/daemon/watch.rs
+@@ -1,7 +1,8 @@
+ //! Watch-directory ingestion for `.torrent` files.
+ //! Runs on the daemon's control dispatcher without touching engine invariants.
+ use crate::control::{Control, Request};
+-use rustix::fs::{Mode, OFlags, RenameFlags, openat, renameat_with};
++use crate::rename::rename_noreplace;
++use rustix::fs::{Mode, OFlags, openat};
+ use std::{
+     collections::HashMap,
+     ffi::OsString,
+@@ -379,11 +380,11 @@ fn claim_and_read(dir: &Path, name: &OsString) -> io::Result<Claimed> {
+         Ok(None) => {
+             // Entry was swapped to a non-regular file or symlink right before claiming;
+             // restore it without modifying or ingesting it.
+-            let _ = renameat_with(&dir_fd, &claim_name, &dir_fd, name, RenameFlags::NOREPLACE);
++            let _ = rename_noreplace(&dir_fd, &claim_name, name);
+             Ok(Claimed::Skipped)
+         }
+         Err(error) => {
+-            let _ = renameat_with(&dir_fd, &claim_name, &dir_fd, name, RenameFlags::NOREPLACE);
++            let _ = rename_noreplace(&dir_fd, &claim_name, name);
+             Err(error)
+         }
+     }
+@@ -423,7 +424,7 @@ fn claim_entry(dir: &File, name: &OsString) -> io::Result<Option<OsString>> {
+             format!("{CLAIM_MARKER}.{attempt}")
+         };
+         let target = bounded_name(".", name, &suffix);
+-        match renameat_with(dir, name, dir, &target, RenameFlags::NOREPLACE) {
++        match rename_noreplace(dir, name, &target) {
+             Ok(()) => return Ok(Some(target)),
+             Err(rustix::io::Errno::EXIST) => continue,
+             Err(rustix::io::Errno::NOENT) => return Ok(None),
+@@ -464,7 +465,7 @@ fn move_claimed(dir: &Path, original: &OsString, claim: &OsString, suffix: &str)
+             format!(".{suffix}.{attempt}")
+         };
+         let target = bounded_name("", original, &full_suffix);
+-        match renameat_with(&dir_fd, claim, &dir_fd, &target, RenameFlags::NOREPLACE) {
++        match rename_noreplace(&dir_fd, claim, &target) {
+             Ok(()) => return Ok(()),
+             Err(rustix::io::Errno::EXIST) => continue,
+             Err(rustix::io::Errno::NOENT) => return Ok(()),
+@@ -483,13 +484,7 @@ async fn restore_claim(dir: &Path, original: &OsString, claim: OsString) {
+     let file_path = dir.join(original);
+     match tokio::task::spawn_blocking(move || -> io::Result<()> {
+         let dir_fd = open_dir(&dir_path)?;
+-        match renameat_with(
+-            &dir_fd,
+-            &claim,
+-            &dir_fd,
+-            &original_name,
+-            RenameFlags::NOREPLACE,
+-        ) {
++        match rename_noreplace(&dir_fd, &claim, &original_name) {
+             Ok(()) | Err(rustix::io::Errno::EXIST | rustix::io::Errno::NOENT) => Ok(()),
+             Err(error) => Err(error.into()),
+         }
+diff --git a/src/engine/provisioning/paths.rs b/src/engine/provisioning/paths.rs
+index b153818..6b6cb4a 100644
+--- a/src/engine/provisioning/paths.rs
++++ b/src/engine/provisioning/paths.rs
+@@ -4,7 +4,8 @@ use super::{
+     seed_files::Identity,
+ };
+ use crate::protocol::metainfo::{FileKind, Layout, OwnedMetainfo};
+-use rustix::fs::{AtFlags, Mode, RenameFlags, mkdirat, renameat_with, statat, unlinkat};
++use crate::rename::rename_noreplace;
++use rustix::fs::{AtFlags, Mode, mkdirat, statat, unlinkat};
+ use std::{
+     collections::{BTreeSet, HashMap, HashSet},
+     ffi::OsStr,
+@@ -508,13 +509,7 @@ impl PayloadPaths {
+             if stat.st_dev != meta.st_dev || stat.st_ino != meta.st_ino {
+                 return Err(invalid("partial payload changed before rename"));
+             }
+-            renameat_with(
+-                &parent,
+-                partial_name(path),
+-                &parent,
+-                filename(path),
+-                RenameFlags::NOREPLACE,
+-            )?;
++            rename_noreplace(&parent, partial_name(path), filename(path))?;
+         }
+         Ok(())
+     }
+diff --git a/src/engine/session/port_map.rs b/src/engine/session/port_map.rs
+index e0dc05f..6a254f6 100644
+--- a/src/engine/session/port_map.rs
++++ b/src/engine/session/port_map.rs
+@@ -330,7 +330,7 @@ async fn gateway() -> io::Result<SocketAddr> {
+         best.map(|(_, ip)| SocketAddr::new(ip.into(), 5351))
+             .ok_or_else(|| io::Error::other("no IPv4 default gateway"))
+     }
+-    #[cfg(target_os = "macos")]
++    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+     {
+         let output = tokio::process::Command::new("/sbin/route")
+             .args(["-n", "get", "default"])
+diff --git a/src/lib.rs b/src/lib.rs
+index 3ed4b13..18b8389 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -95,6 +95,7 @@
+ //! [user guide](https://spill.rs/docs/) covers daemon installation and operation.
+ 
+ mod http;
++mod rename;
+ 
+ pub mod engine;
+ pub mod protocol;
+diff --git a/src/rename.rs b/src/rename.rs
+new file mode 100644
+index 0000000..02b16c4
+--- /dev/null
++++ b/src/rename.rs
+@@ -0,0 +1,29 @@
++use rustix::{io, path::Arg};
++use std::fs::File;
++
++#[cfg(not(target_os = "freebsd"))]
++pub(crate) fn rename_noreplace(dir: &File, old: impl Arg, new: impl Arg) -> io::Result<()> {
++    rustix::fs::renameat_with(dir, old, dir, new, rustix::fs::RenameFlags::NOREPLACE)
++}
++
++#[cfg(target_os = "freebsd")]
++pub(crate) fn rename_noreplace(dir: &File, old: impl Arg, new: impl Arg) -> io::Result<()> {
++    use std::os::fd::AsRawFd;
++
++    let fd = dir.as_raw_fd();
++    old.into_with_c_str(|old| {
++        new.into_with_c_str(|new| {
++            // SAFETY: The borrowed file and C strings stay valid throughout the call.
++            #[allow(unsafe_code)]
++            let result = unsafe {
++                libc::renameat2(fd, old.as_ptr(), fd, new.as_ptr(), libc::RENAME_NOREPLACE)
++            };
++
++            if result == -1 {
++                let errno = std::io::Error::last_os_error().raw_os_error().unwrap();
++                return Err(io::Errno::from_raw_os_error(errno));
++            }
++            Ok(())
++        })
++    })
++}

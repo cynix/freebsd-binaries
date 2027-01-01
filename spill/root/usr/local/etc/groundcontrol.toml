@@ -1,0 +1,21 @@
+[env]
+XDG_RUNTIME_DIR = "/spill"
+
+[[processes]]
+name = "spill"
+run = [
+    "/usr/local/bin/spill",
+    "serve",
+    "--web=127.0.0.1:8081",
+    "--state-dir=/spill",
+    "--download-dir=/downloads",
+]
+
+[[processes]]
+name = "oauth2-proxy"
+run = [
+    "/usr/local/bin/oauth2-proxy",
+    "--config=/usr/local/etc/oauth2-proxy.cfg",
+    "--http-address=0.0.0.0:8080",
+    "--upstream=http://127.0.0.1:8081/",
+]

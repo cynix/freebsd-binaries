@@ -251,7 +251,6 @@ piecemeal:
           PIECEMEAL_DATA_DIR: /data
           PIECEMEAL_DOWNLOAD_DIR: /downloads
         user: piecemeal=850  # qbittorrent
-        script: install -d -o 850 -g 850 data downloads
 
 pocket-id:
   container:
@@ -370,6 +369,29 @@ snixy:
       - release: cynix/snixy
         glob: "snixy-v{version}-freebsd_{arch}.tar.gz"
     user: snixy=940  # _tcpproxy
+
+spill:
+  source: spillrs/spill
+  builder: cargo
+  packages:
+    spill:
+      container:
+        base: freebsd:runtime
+        assets:
+          - release:
+              repo: cynix/freebsd-binaries
+              ref: /groundcontrol-v(?P<version>.+)/
+            glob: "groundcontrol-v{version}-{triple}.tar.gz"
+            files:
+              - src: groundcontrol
+          - release:
+              repo: cynix/freebsd-binaries
+              ref: /oauth2-proxy-v(?P<version>.+)/
+            glob: "oauth2-proxy-{version}-freebsd_{arch}.tar.gz"
+            files:
+              - src: oauth2-proxy
+        user: spill=850  # qbittorrent
+        entrypoint: [/usr/local/bin/groundcontrol, /usr/local/etc/groundcontrol.toml]
 
 step:
   source: smallstep/cli

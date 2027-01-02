@@ -14,9 +14,10 @@ name = "oauth2-proxy"
 run = [
     "/usr/local/bin/oauth2-proxy",
     "--config=/usr/local/etc/oauth2-proxy.cfg",
+    "--skip-provider-button=true",
     "--http-address=0.0.0.0:8080",
     "--upstream=http://127.0.0.1:8081/",
-    "--skip-auth-route=^/api/",
     "--pass-user-headers=true",
+    "--skip-auth-route=^/api/",
     "--skip-auth-strip-headers=true",
 ]
